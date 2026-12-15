@@ -20,13 +20,13 @@ absolute relay-chain block number. Pruning keeps the key small without requiring
 the verifier to know the session start.
 
 The harness uses synthetic one-block sessions and takes the first path's
-sibling hashes from `beefy-commitment.json`. In each session 401 of 600 validators
-sign. The contract checks one initial signature and 31 signatures selected by
+sibling hashes from `beefy-commitment.json`. In each session 214 of 320 validators
+sign. The contract checks one initial signature and 30 signatures selected by
 PREVRANDAO. The test also rejects the previous set's membership proof and a
 valid signature made at the wrong leaf.
 
 On Anvil 1.10.1 with Amsterdam rules and the production compiler profile the
-handovers used 6.32M and 6.30M gas, excluding deployment. The second MMR
+handovers used 6.07M and 6.05M gas, excluding deployment. The second MMR
 proof is shorter. Anvil 1.8.6 charged the older calldata floor on this test.
 
 The [leanXMSS verifier initcode](https://github.com/ethereum/lean-xmss/blob/58a2b86475946f5d0bce7545176193f5cce332e5/evm/bytecode/leanxmss_initcode.hex)

@@ -19,7 +19,7 @@ from web3 import Web3
 from web3.exceptions import ContractCustomError
 
 HERE = Path(__file__).resolve().parent
-N = 600
+N = 320
 QUORUM = N - (N - 1) // 3
 DELAY = 128
 GAS_LIMIT = 2**24
@@ -171,7 +171,7 @@ def rotate(w3, client, active, future, block, leaf, proof, order, previous=None)
 
     sample = client.createFinalBitfield(digest, bits).call()
     proofs = [validator(i) for i in range(N) if sample[i // 256] >> (i % 256) & 1]
-    assert len(proofs) == 31
+    assert len(proofs) == 30
 
     def final(selected, candidate=new_leaf):
         return client.submitFinal(commitment, bits, selected, candidate, proof, order)
