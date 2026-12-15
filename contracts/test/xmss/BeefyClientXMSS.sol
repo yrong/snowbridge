@@ -88,7 +88,7 @@ contract BeefyClientXMSS {
         }
         Bitfield.validatePadding(bitfield, n);
         bytes32 digest = computeCommitmentHash(commitment);
-        verifyValidator(validators, bitfield, proof, digest);
+        verifyValidator(validators, bitfield, proof, digest, commitment.blockNumber);
         uint16 uses = validators.usageCounters.get(proof.index);
         validators.usageCounters.set(proof.index, Math.saturatingAdd(uses, 1));
         uint256 required = minNumRequiredSignatures + Math.log2(n, Math.Rounding.Ceil) + 1 + 2
@@ -146,16 +146,7 @@ contract BeefyClientXMSS {
             revert BeefyClient.StaleCommitment();
         }
         bytes32 digest = computeCommitmentHash(commitment);
-        uint256[] memory sample = createFinalBitfield(digest, bitfield);
-        bytes32 id = ticketID(digest);
-        if (proofs.length != tickets[id].numRequiredSignatures) {
-            revert BeefyClient.InvalidValidatorProofLength();
-        }
-        BeefyClient.ValidatorSetState storage validators = validatorSet(commitment.validatorSetID);
-        for (uint256 i; i < proofs.length; ++i) {
-            verifyValidator(validators, sample, proofs[i], digest);
-            Bitfield.unset(sample, proofs[i].index);
-        }
+        verifySample(commitment, bitfield, proofs, digest);
 
         bytes32 root = mmrRoot(commitment);
         if (commitment.validatorSetID == nextValidatorSet.id) {
@@ -175,15 +166,34 @@ contract BeefyClientXMSS {
         }
         latestMMRRoot = root;
         latestBeefyBlock = commitment.blockNumber;
-        delete tickets[id];
+        delete tickets[ticketID(digest)];
         emit BeefyClient.NewMMRRoot(root, commitment.blockNumber);
+    }
+
+    function verifySample(
+        BeefyClient.Commitment calldata commitment,
+        uint256[] calldata bitfield,
+        ValidatorProof[] calldata proofs,
+        bytes32 digest
+    ) internal view {
+        uint256[] memory sample = createFinalBitfield(digest, bitfield);
+
+        if (proofs.length != tickets[ticketID(digest)].numRequiredSignatures) {
+            revert BeefyClient.InvalidValidatorProofLength();
+        }
+        BeefyClient.ValidatorSetState storage validators = validatorSet(commitment.validatorSetID);
+        for (uint256 i; i < proofs.length; ++i) {
+            verifyValidator(validators, sample, proofs[i], digest, commitment.blockNumber);
+            Bitfield.unset(sample, proofs[i].index);
+        }
     }
 
     function verifyValidator(
         BeefyClient.ValidatorSetState storage validators,
         uint256[] memory bitfield,
         ValidatorProof calldata proof,
-        bytes32 digest
+        bytes32 digest,
+        uint32 height
     ) internal view {
         bytes32 keyHash = keccak256(abi.encodePacked(proof.root, proof.parameter));
         if (
@@ -193,17 +203,11 @@ contract BeefyClientXMSS {
         ) {
             revert BeefyClient.InvalidValidatorProof();
         }
-        // leanVM prefixes the signature with a little-endian XMSS leaf index, independent of the validator index.
         bytes calldata sig = proof.signature;
         if (
-            sig.length != 2264
+            sig.length != 2264 || bytes4(sig[:4]) != ScaleCodec.encodeU32(height)
                 || !verifier.verify(
-                    proof.root,
-                    proof.parameter,
-                    ScaleCodec.reverse32(uint32(bytes4(sig[:4]))),
-                    digest,
-                    bytes8(0),
-                    sig[4:]
+                    proof.root, proof.parameter, height, digest, bytes8(0), sig[4:]
                 )
         ) revert BeefyClient.InvalidSignature();
     }
@@ -229,19 +233,13 @@ contract BeefyClientXMSS {
         pure
         returns (bytes32)
     {
-        bytes memory payload = ScaleCodec.checkedEncodeCompactU32(commitment.payload.length);
-        for (uint256 i; i < commitment.payload.length; ++i) {
-            BeefyClient.PayloadItem calldata item = commitment.payload[i];
-            payload = bytes.concat(
-                payload,
-                item.payloadID,
-                ScaleCodec.checkedEncodeCompactU32(item.data.length),
-                item.data
-            );
-        }
+        bytes32 root = mmrRoot(commitment);
         return keccak256(
             bytes.concat(
-                payload,
+                ScaleCodec.checkedEncodeCompactU32(1),
+                bytes2("mh"),
+                ScaleCodec.checkedEncodeCompactU32(32),
+                root,
                 ScaleCodec.encodeU32(commitment.blockNumber),
                 ScaleCodec.encodeU64(commitment.validatorSetID)
             )
@@ -249,14 +247,12 @@ contract BeefyClientXMSS {
     }
 
     function mmrRoot(BeefyClient.Commitment calldata commitment) internal pure returns (bytes32) {
-        for (uint256 i; i < commitment.payload.length; ++i) {
-            BeefyClient.PayloadItem calldata item = commitment.payload[i];
-            if (item.payloadID == bytes2("mh")) {
-                if (item.data.length != 32) revert BeefyClient.InvalidMMRRootLength();
-                return bytes32(item.data);
-            }
+        if (commitment.payload.length != 1 || commitment.payload[0].payloadID != bytes2("mh")) {
+            revert BeefyClient.CommitmentNotRelevant();
         }
-        revert BeefyClient.CommitmentNotRelevant();
+        bytes calldata data = commitment.payload[0].data;
+        if (data.length != 32) revert BeefyClient.InvalidMMRRootLength();
+        return bytes32(data);
     }
 
     function hashLeaf(BeefyClient.MMRLeaf calldata leaf) internal pure returns (bytes32) {

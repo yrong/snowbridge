@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Snowfork <contact@snowfork.com>
 
-"""Run an interactive BEEFY handover on a private Amsterdam Anvil node."""
+"""Run consecutive interactive BEEFY handovers on a private Amsterdam Anvil node."""
 
 import json
 import struct
@@ -63,6 +63,25 @@ def reject(call, error):
     raise AssertionError(f"expected {error}")
 
 
+def receipt(w3, tx):
+    result = w3.eth.wait_for_transaction_receipt(tx)
+    assert result.status == 1, tx.hex()
+    return result
+
+
+def session(set_id, block):
+    signers = [
+        pq.XmssSecretKey.from_seed_pruned(
+            keccak(b"BEEFY XMSS test" + struct.pack("<QI", set_id, i)), block - 1, block + 1
+        )
+        for i in range(N)
+    ]
+    keys = [k.public_key for k in signers]
+    assert len(set(keys)) == N
+    tree = levels(keys)
+    return (set_id, N, tree[-1][0]), signers, keys, tree
+
+
 def handover(w3):
     w3.eth.default_account = w3.eth.accounts[0]
     params = json.loads((HERE.parent / "data/beefy-commitment.json").read_text())["params"]
@@ -70,24 +89,38 @@ def handover(w3):
     set_id = params["commitment"]["validatorSetID"]
     leaf = params["leaf"]
     proof = [Web3.to_bytes(hexstr=h) for h in params["leafProof"]]
-    order = params["leafProofOrder"]
+    current = session(set_id - 1, block - 1)[0]
+    active = session(set_id, block)
+    signing = active[0]
+    queued = session(set_id + 1, block + 1)
+    future = queued[0]
 
-    # Test-only keys, each pruned to the single leaf used for this commitment.
-    signers = [
-        pq.XmssSecretKey.from_seed_pruned(
-            keccak(b"BEEFY XMSS test" + i.to_bytes(4, "little")), block, block
-        )
-        for i in range(N)
-    ]
-    keys = [k.public_key for k in signers]
-    assert len(set(keys)) == N
-    tree = levels(keys)
-    current = (set_id - 1, N, levels(keys[::-1])[-1][0])
-    signing = (set_id, N, tree[-1][0])
-    future = (set_id + 1, N, levels(keys[1:] + keys[:1])[-1][0])
+    code = bytes.fromhex((HERE / "leanxmss_initcode.hex").read_text())
+    verifier = receipt(
+        w3, w3.eth.send_transaction({"data": code, "gas": GAS_LIMIT})
+    ).contractAddress
+    artifact = json.loads(
+        (HERE.parents[1] / "out/BeefyClientXMSS.sol/BeefyClientXMSS.json").read_text()
+    )
+    factory = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"]["object"])
+    deploy = factory.constructor(verifier, DELAY, 12, 20, block - 1, current, signing)
+    deployment = receipt(w3, deploy.transact({"gas": deploy.estimate_gas()}))
+    print(f"Client deployment (separate): {deployment.gasUsed:,} gas")
+    address = deployment.contractAddress
+    client = w3.eth.contract(address=address, abi=artifact["abi"]).functions
+
+    # Finish a perfect peak, then bag the next leaf against it.
+    root, previous = rotate(w3, client, active, future, block, leaf, proof, (1 << len(proof)) - 1)
+    following = session(set_id + 2, block + 2)[0]
+    rotate(w3, client, queued, following, block + 1, leaf, [root], 0, previous)
+
+
+def rotate(w3, client, active, future, block, leaf, proof, order, previous=None):
+    signing, signers, keys, tree = active
+    set_id = signing[0]
     new_leaf = (
         leaf["version"],
-        leaf["parentNumber"],
+        block - 1,
         Web3.to_bytes(hexstr=leaf["parentHash"]),
         *future,
         Web3.to_bytes(hexstr=leaf["parachainHeadsRoot"]),
@@ -101,29 +134,12 @@ def handover(w3):
     def validator(i):
         return (i, keys[i][:20], keys[i][20:], signatures[i], path(tree, i))
 
-    def receipt(tx):
-        result = w3.eth.wait_for_transaction_receipt(tx)
-        assert result.status == 1, tx.hex()
-        return result
-
-    code = bytes.fromhex((HERE / "leanxmss_initcode.hex").read_text())
-    verifier = receipt(w3.eth.send_transaction({"data": code, "gas": GAS_LIMIT})).contractAddress
-    artifact = json.loads(
-        (HERE.parents[1] / "out/BeefyClientXMSS.sol/BeefyClientXMSS.json").read_text()
-    )
-    factory = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"]["object"])
-    deploy = factory.constructor(verifier, DELAY, 12, 20, block - 1, current, signing)
-    deployment = receipt(deploy.transact({"gas": deploy.estimate_gas()}))
-    print(f"Client deployment (separate): {deployment.gasUsed:,} gas")
-    address = deployment.contractAddress
-    client = w3.eth.contract(address=address, abi=artifact["abi"]).functions
     assert client.computeCommitmentHash(commitment).call() == digest
-
     costs = []
 
     def submit(call):
         tx = call.transact({"gas": GAS_LIMIT})
-        result = receipt(tx)
+        result = receipt(w3, tx)
         size = len(w3.eth.get_transaction(tx)["input"])
         if result.gasUsed < size * 64:
             raise RuntimeError("Missing Amsterdam calldata floor. Use Anvil 1.10.1.")
@@ -131,6 +147,17 @@ def handover(w3):
         costs.append(result.gasUsed)
 
     first = validator(0)
+    extra = (block, set_id, [(b"mh", root), (b"zz", b"extra")])
+    reject(client.submitInitial(extra, bits, first), "CommitmentNotRelevant")
+    # Valid signature on the right message, but at a different one-time leaf.
+    wrong_leaf = signers[0].sign(digest + bytes(8), block + 1)
+    pq.xmss_verify(keys[0], digest + bytes(8), wrong_leaf)
+    reject(
+        client.submitInitial(commitment, bits, (*first[:3], wrong_leaf, first[4])),
+        "InvalidSignature",
+    )
+    if previous is not None:
+        reject(client.submitInitial(commitment, bits, previous), "InvalidValidatorProof")
     reject(
         client.submitInitial(commitment, bits, (*first[:3], signatures[1], first[4])),
         "InvalidSignature",
@@ -152,7 +179,7 @@ def handover(w3):
     reject(final([proofs[0]] + proofs[:-1]), "InvalidValidatorProof")
     bad = (*proofs[-1][:3], proofs[-1][3][::-1], proofs[-1][4])
     reject(final(proofs[:-1] + [bad]), "InvalidSignature")
-    reject(final(proofs, (*new_leaf[:5], current[2], new_leaf[6])), "InvalidMMRLeafProof")
+    reject(final(proofs, (*new_leaf[:5], signing[2], new_leaf[6])), "InvalidMMRLeafProof")
     submit(final(proofs))
 
     assert client.latestBeefyBlock().call() == block
@@ -164,6 +191,7 @@ def handover(w3):
         f"Signed: {QUORUM}/{N}. Verified on chain: 1 initial and {len(proofs)} sampled signatures."
     )
     print(f"Handover total: {sum(costs):,} gas")
+    return root, first
 
 
 def main():
