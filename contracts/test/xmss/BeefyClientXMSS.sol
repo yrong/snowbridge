@@ -21,7 +21,7 @@ interface ILeanXmss {
     ) external pure returns (bool);
 }
 
-/// Experimental interactive BEEFY client. Authority roots commit to distinct leanXMSS keys.
+/// Experimental BEEFY client. Authority roots commit to distinct leanXMSS keys.
 contract BeefyClientXMSS {
     struct ValidatorProof {
         uint256 index;
@@ -30,6 +30,14 @@ contract BeefyClientXMSS {
         bytes signature;
         bytes32[] proof;
     }
+
+    struct PendingSample {
+        bytes32 digest;
+        uint256[] remaining;
+    }
+
+    uint256 public constant fiatShamirRequiredSignatures = 93;
+    mapping(address => PendingSample) private pending;
 
     ILeanXmss public immutable verifier;
     uint256 public immutable randaoCommitDelay;
@@ -75,19 +83,10 @@ contract BeefyClientXMSS {
         uint256[] calldata bitfield,
         ValidatorProof calldata proof
     ) external {
-        if (commitment.blockNumber <= latestBeefyBlock) {
-            revert BeefyClient.StaleCommitment();
-        }
+        bytes32 digest = freshCommitmentHash(commitment);
         BeefyClient.ValidatorSetState storage validators = validatorSet(commitment.validatorSetID);
         uint256 n = validators.length;
-        if (
-            bitfield.length != Bitfield.containerLength(n)
-                || Bitfield.countSetBits(bitfield, n) < n - (n - 1) / 3
-        ) {
-            revert BeefyClient.InvalidBitfield();
-        }
-        Bitfield.validatePadding(bitfield, n);
-        bytes32 digest = computeCommitmentHash(commitment);
+        validateClaim(bitfield, n);
         verifyValidator(validators, bitfield, proof, digest, commitment.blockNumber);
         uint16 uses = validators.usageCounters.get(proof.index);
         validators.usageCounters.set(proof.index, Math.saturatingAdd(uses, 1));
@@ -142,12 +141,102 @@ contract BeefyClientXMSS {
         bytes32[] calldata leafProof,
         uint256 leafProofOrder
     ) external {
-        if (commitment.blockNumber <= latestBeefyBlock) {
-            revert BeefyClient.StaleCommitment();
-        }
-        bytes32 digest = computeCommitmentHash(commitment);
-        verifySample(commitment, bitfield, proofs, digest);
+        bytes32 digest = freshCommitmentHash(commitment);
+        uint256[] memory sample = createFinalBitfield(digest, bitfield);
+        verifyBatch(commitment, digest, sample, proofs, true);
 
+        delete tickets[ticketID(digest)];
+        applyCommitment(commitment, leaf, leafProof, leafProofOrder);
+    }
+
+    function validateClaim(uint256[] calldata bitfield, uint256 n) internal pure {
+        if (
+            bitfield.length != Bitfield.containerLength(n)
+                || Bitfield.countSetBits(bitfield, n) < n - (n - 1) / 3
+        ) {
+            revert BeefyClient.InvalidBitfield();
+        }
+        Bitfield.validatePadding(bitfield, n);
+    }
+
+    function createFiatShamirFinalBitfield(
+        BeefyClient.Commitment calldata commitment,
+        uint256[] calldata bitfield
+    ) external view returns (uint256[] memory) {
+        return fiatShamirSample(
+            computeCommitmentHash(commitment), bitfield, validatorSet(commitment.validatorSetID)
+        );
+    }
+
+    function fiatShamirSample(
+        bytes32 digest,
+        uint256[] calldata bitfield,
+        BeefyClient.ValidatorSetState storage validators
+    ) internal view returns (uint256[] memory) {
+        uint256 n = validators.length;
+        validateClaim(bitfield, n);
+        // Keep the transcript identical to BeefyClient.createFiatShamirHash.
+        bytes32 inner = sha256(
+            abi.encode(
+                digest, keccak256(abi.encodePacked(bitfield)), validators.root, validators.id, n
+            )
+        );
+        bytes32 seed = sha256(bytes.concat("SNOWBRIDGE-FIAT-SHAMIR-V1", inner));
+        return Bitfield.subsample(
+            uint256(seed), bitfield, n, Math.min(fiatShamirRequiredSignatures, n / 3 + 1)
+        );
+    }
+
+    // A relayer can replace its own unfinished sample by starting again from scratch.
+    function submitFiatShamirInitial(
+        BeefyClient.Commitment calldata commitment,
+        uint256[] calldata bitfield,
+        ValidatorProof[] calldata proofs
+    ) external {
+        bytes32 digest = freshCommitmentHash(commitment);
+        uint256[] memory sample =
+            fiatShamirSample(digest, bitfield, validatorSet(commitment.validatorSetID));
+        verifyBatch(commitment, digest, sample, proofs, false);
+        pending[msg.sender] = PendingSample(digest, sample);
+    }
+
+    function submitFiatShamirBatch(
+        BeefyClient.Commitment calldata commitment,
+        ValidatorProof[] calldata proofs
+    ) external {
+        pending[msg.sender].remaining = continueSample(commitment, proofs, false);
+    }
+
+    function submitFiatShamirFinal(
+        BeefyClient.Commitment calldata commitment,
+        ValidatorProof[] calldata proofs,
+        BeefyClient.MMRLeaf calldata leaf,
+        bytes32[] calldata leafProof,
+        uint256 leafProofOrder
+    ) external {
+        continueSample(commitment, proofs, true);
+        delete pending[msg.sender];
+        applyCommitment(commitment, leaf, leafProof, leafProofOrder);
+    }
+
+    function continueSample(
+        BeefyClient.Commitment calldata commitment,
+        ValidatorProof[] calldata proofs,
+        bool finalBatch
+    ) internal view returns (uint256[] memory sample) {
+        PendingSample storage ticket = pending[msg.sender];
+        bytes32 digest = freshCommitmentHash(commitment);
+        if (ticket.digest != digest) revert BeefyClient.InvalidTicket();
+        sample = ticket.remaining;
+        verifyBatch(commitment, digest, sample, proofs, finalBatch);
+    }
+
+    function applyCommitment(
+        BeefyClient.Commitment calldata commitment,
+        BeefyClient.MMRLeaf calldata leaf,
+        bytes32[] calldata leafProof,
+        uint256 leafProofOrder
+    ) internal {
         bytes32 root = mmrRoot(commitment);
         if (commitment.validatorSetID == nextValidatorSet.id) {
             if (leaf.nextAuthoritySetID <= nextValidatorSet.id) {
@@ -166,19 +255,21 @@ contract BeefyClientXMSS {
         }
         latestMMRRoot = root;
         latestBeefyBlock = commitment.blockNumber;
-        delete tickets[ticketID(digest)];
         emit BeefyClient.NewMMRRoot(root, commitment.blockNumber);
     }
 
-    function verifySample(
+    function verifyBatch(
         BeefyClient.Commitment calldata commitment,
-        uint256[] calldata bitfield,
+        bytes32 digest,
+        uint256[] memory sample,
         ValidatorProof[] calldata proofs,
-        bytes32 digest
+        bool finalBatch
     ) internal view {
-        uint256[] memory sample = createFinalBitfield(digest, bitfield);
-
-        if (proofs.length != tickets[ticketID(digest)].numRequiredSignatures) {
+        uint256 remaining = Bitfield.countSetBits(sample);
+        if (
+            proofs.length == 0
+                || (finalBatch ? proofs.length != remaining : proofs.length >= remaining)
+        ) {
             revert BeefyClient.InvalidValidatorProofLength();
         }
         BeefyClient.ValidatorSetState storage validators = validatorSet(commitment.validatorSetID);
@@ -226,6 +317,15 @@ contract BeefyClientXMSS {
 
     function ticketID(bytes32 digest) internal view returns (bytes32) {
         return keccak256(abi.encode(msg.sender, digest));
+    }
+
+    function freshCommitmentHash(BeefyClient.Commitment calldata commitment)
+        internal
+        view
+        returns (bytes32)
+    {
+        if (commitment.blockNumber <= latestBeefyBlock) revert BeefyClient.StaleCommitment();
+        return computeCommitmentHash(commitment);
     }
 
     function computeCommitmentHash(BeefyClient.Commitment calldata commitment)
