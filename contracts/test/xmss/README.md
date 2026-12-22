@@ -1,67 +1,80 @@
-# Interactive and batched Fiat-Shamir BEEFY with leanXMSS
+# BEEFY migration from ECDSA to leanXMSS
 
-Run from `contracts` with Foundry 1.10.1 and uv. The script creates and stops
-its own local Anvil node. It needs no wallet or external RPC.
+Run from `contracts` with Foundry 1.10.1, uv and the Rust toolchain for
+[yrong/polkadot-sdk#68](https://github.com/yrong/polkadot-sdk/pull/68).
+Pass the path to the SDK checkout. The tested SDK revision is
+[`26234e112b1`](https://github.com/yrong/polkadot-sdk/commit/26234e112b1bcb572dcca5022a00c87a3dde2a65).
 
 ```sh
 FOUNDRY_PROFILE=production forge build test/xmss/BeefyClientXMSS.sol src/BeefyClient.sol
-uv run test/xmss/handover.py
+uv run test/xmss/handover.py /path/to/polkadot-sdk
 ```
 
-The prototype checks two consecutive handovers with fresh XMSS keys for each
-validator set. Each authority leaf commits to a 40-byte public key. The first
-commitment authenticates the queued set through an MMR leaf. The second uses
-those keys to sign the next commitment. Neither step needs a separate signature
-over the next key.
+The harness builds the SDK with `xmss-experimental` and compiles `sign.rs` against
+those libraries. It creates fresh in-memory keys and starts a private Anvil node.
+It needs no wallet or external RPC. Only public fixtures leave the Rust process.
 
-Each commitment contains a single MMR root. Validators sign the commitment hash
-padded on the right with eight zeros. The XMSS leaf index must equal the
-absolute relay-chain block number. Pruning keeps the key small without requiring
-the verifier to know the session start.
+## Trust and handovers
 
-The harness uses synthetic one-block sessions and takes the first path's
-sibling hashes from `beefy-commitment.json`. In each session 214 of 320 validators
-sign the same commitment for both paths. The participant indices span both
-bitfield words. Each path runs on a separate deployment.
+Each synthetic set has 320 authorities. The same 214 signers per round span both
+bitfield words. Rust verifies ownership, signs each vote, checks the signatures and
+advances the SDK reference client through all three rounds. Python independently
+checks the 642 XMSS signatures and rebuilds the ECDSA and XMSS authority trees.
 
-## Three-transaction Fiat-Shamir handover
+1. The Ethereum client starts with the trusted ECDSA address root of set 12766.
+   It verifies 214 ordered ECDSA membership proofs and signatures on a dual-signed
+   commitment. The matching MMR leaf supplies the ID and size of set 12767.
+   The signed `xm` entry supplies that set's XMSS root. The MMR leaf still contains
+   the ECDSA address root.
+2. The deployer models consumer governance. It can permanently disable ECDSA
+   bootstrap. The test checks the cutoff before bootstrap on a separate deployment,
+   then enables it on both bootstrapped clients.
+3. Sets 12767 and 12768 sign with XMSS alone. Both clients verify the same
+   commitments and install the same successors. The interactive path checks one
+   initial signature and 30 sampled after a 128-block PREVRANDAO delay. The
+   Fiat-Shamir path draws 93 positions once and checks three batches of 31. Only
+   the final batch updates the MMR root and authority set.
 
-The prototype uses 93 signatures for the 320-validator experiment. The harness
-checks that the sample matches `BeefyClient` configured with the same threshold.
-It uses one membership proof per signer.
+The SCALE commitment contains exactly two ordered 32-byte entries, `mh` for the
+MMR root and `xm` for the queued XMSS keys. ECDSA and sampling use the ordinary
+commitment hash. The harness cross-checks this hash and the Fiat-Shamir sample
+against `BeefyClient`. The XMSS message uses the SDK's provisional domain and
+the synthetic relay-chain genesis hash. The signature leaf index must equal
+the absolute block number.
 
-1. `submitFiatShamirInitial` checks the claimed quorum, draws the sample once,
-   verifies 31 signatures and stores the commitment digest and remaining bitmap.
-2. `submitFiatShamirBatch` verifies another 31 and clears those positions.
-3. `submitFiatShamirFinal` requires all remaining signatures and checks the
-   MMR leaf proof before rotating the set and publishing the root.
+```text
+keccak256("BEEFY/vote/1" || genesis_hash || SCALE(commitment)) || "BEEFYVT1"
+```
 
-The relayer chooses batch sizes and can repeat the middle step. Each sender
-has one pending sample. Starting over replaces that sender's progress. A failed
-final transaction can be retried. A competing update can make the commitment
-stale. The harness tests these cases, duplicate signers and invalid proofs.
+The tests reject malformed payloads, altered roots, invalid MMR leaves, a wrong
+genesis hash, a valid signature at the wrong height, duplicate signers and stale
+or incomplete batches. They also retry a reverted final transaction.
 
 ## Local measurements
 
-Anvil 1.10.1 with Amsterdam rules, production compiler profile. The table
-covers successful handover transactions and excludes deployment and test calls.
+One run on Anvil 1.10.1 with Amsterdam rules, Solidity 0.8.34 and the production
+compiler profile. Fresh keys and sampling can change the totals slightly.
 
-| Call | First signed transaction size | First handover gas | Second handover gas |
-|---|---:|---:|---:|
-| Initial | 87,930 B | 5,634,968 | 5,634,968 |
-| Batch | 87,802 B | 5,626,776 | 5,626,776 |
-| Final | 87,226 B | 5,589,912 | 5,567,384 |
-| **Fiat-Shamir total** | | **16,851,656** | **16,829,128** |
+| Operation | First handover gas | Second handover gas |
+|---|---:|---:|
+| Interactive initial | 453,900 | 453,989 |
+| Capture PREVRANDAO | 128,892 | 128,892 |
+| Interactive final | 5,481,368 | 5,471,128 |
+| **Interactive total** | **6,064,160** | **6,054,009** |
+| Fiat-Shamir initial | 5,645,208 | 5,645,208 |
+| Fiat-Shamir batch | 5,637,016 | 5,637,016 |
+| Fiat-Shamir final | 5,608,344 | 5,573,528 |
+| **Fiat-Shamir total** | **16,890,568** | **16,855,752** |
 
-The second handover uses a shorter MMR proof. Each transaction fits the
-128 KiB size check and a gas limit of 2²⁴. The interactive path checks one
-initial signature and 30 sampled via PREVRANDAO. It used about 6.05M gas per
-handover. Fiat-Shamir avoids the randomness wait and costs about 2.8 times
-as much in this fixture.
+One-time bootstrap used **7,371,672 gas** in a 115,066-byte signed transaction.
+The largest XMSS transaction was 88,090 bytes. Bootstrap and each handover
+transaction passed with a gas limit of 2²⁴ and stayed below 128 KiB. The table
+excludes bootstrap, deployment and negative tests.
+
+**Deployment needs separate validation.** Anvil accepted the client deployment
+at its estimated 25,419,093 gas. A separate attempt capped at 2²⁴ failed.
+These results establish local interoperability only. The SDK signer loses its
+keys on restart, and the demo supplies synthetic session and MMR data.
 
 The [leanXMSS verifier initcode](https://github.com/ethereum/lean-xmss/blob/58a2b86475946f5d0bce7545176193f5cce332e5/evm/bytecode/leanxmss_initcode.hex)
 is included under the MIT license. The client checks its runtime code hash.
-
-This is a local feasibility test. Production would need authenticated XMSS
-authority roots, a signing domain, and durable leaf allocation across validator
-restarts and failover. Never sign different messages at the same leaf of one key.

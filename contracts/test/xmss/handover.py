@@ -5,11 +5,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: 2026 Snowfork <contact@snowfork.com>
 
-"""Run interactive and batched Fiat-Shamir BEEFY handovers on a private Amsterdam Anvil node."""
+"""Bootstrap with ECDSA and verify SDK-signed XMSS handovers on local Amsterdam Anvil."""
 
 import json
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -73,31 +74,138 @@ def receipt(w3, tx):
     return result
 
 
-def session(set_id, block):
-    signers = [
-        pq.XmssSecretKey.from_seed_pruned(
-            keccak(b"BEEFY XMSS test" + struct.pack("<QI", set_id, i)), block - 1, block + 1
-        )
-        for i in range(N)
-    ]
-    keys = [k.public_key for k in signers]
-    assert len(set(keys)) == N
-    tree = levels(keys)
-    return (set_id, N, tree[-1][0]), signers, keys, tree
+def sdk_fixture(sdk):
+    # Build inside the SDK workspace so its lockfile and leanXMSS dependency patch apply.
+    crates = {
+        "array_bytes",
+        "binary_merkle_tree",
+        "pallet_beefy_mmr",
+        "pallet_mmr",
+        "serde_json",
+        "sp_consensus_beefy",
+        "sp_core",
+        "sp_io",
+        "sp_keystore",
+        "sp_runtime",
+    }
+    build = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--lib",
+            "-p",
+            "pallet-beefy-mmr",
+            "--features",
+            "xmss-experimental",
+            "--message-format=json-render-diagnostics",
+        ],
+        cwd=sdk,
+        stdout=subprocess.PIPE,
+        check=True,
+    )
+    libs = {}
+    for line in build.stdout.splitlines():
+        artifact = json.loads(line)
+        if (
+            artifact["reason"] != "compiler-artifact"
+            or artifact["target"]["name"] not in crates
+        ):
+            continue
+        for filename in artifact["filenames"]:
+            if filename.endswith(".rlib"):
+                libs[artifact["target"]["name"]] = filename
+    with tempfile.TemporaryDirectory() as work:
+        binary = Path(work) / "sign"
+        cmd = [
+            "rustc",
+            "--edition=2021",
+            "-O",
+            HERE / "sign.rs",
+            "-o",
+            binary,
+            "-L",
+            f"dependency={Path(libs['sp_core']).parent}",
+        ]
+        for name in sorted(crates):
+            cmd.extend(["--extern", f"{name}={libs[name]}"])
+        subprocess.run(cmd, cwd=sdk, check=True)
+        return json.loads(subprocess.check_output([binary]))
 
 
-def handover(w3):
+def data(value):
+    return Web3.to_bytes(hexstr=value)
+
+
+def submit(w3, call):
+    tx = call.transact({"gas": GAS_LIMIT})
+    result = receipt(w3, tx)
+    size = len(w3.eth.get_transaction(tx)["input"])
+    if result.gasUsed < size * 64:
+        raise RuntimeError("Missing Amsterdam calldata floor. Use Anvil 1.10.1.")
+    raw_size = len(w3.eth.get_raw_transaction(tx))
+    assert raw_size <= 128 * 1024
+    print(
+        f"{call.fn_name:24} {size:>7,} B calldata  {raw_size:>7,} B tx  "
+        f"{result.gasUsed:>10,} gas"
+    )
+    return result.gasUsed
+
+
+def decode(vote, genesis, active, queued):
+    encoded = data(vote["commitment"])
+    block, set_id = struct.unpack("<IQ", encoded[71:])
+    leaf = struct.unpack("<BI32sQI32s32s", data(vote["leaf"]))
+    proof = list(map(data, vote["proof"]))
+    order = vote["order"]
+    root = mmr_root(leaf, proof, order)
+    xmss = data(queued["xmss"])
+    assert leaf[1] == block - 1 and leaf[3:6] == (set_id + 1, N, data(queued["ecdsa"]))
+    assert encoded[:71] == b"\x08mh\x80" + root + b"xm\x80" + xmss
+    commitment = (block, set_id, [(b"mh", root), (b"xm", xmss)])
+    message = keccak(b"BEEFY/vote/1" + genesis + encoded) + b"BEEFYVT1"
+    signatures = {entry["index"]: data(entry["xmss"]) for entry in vote["signatures"]}
+    assert len(signatures) == QUORUM
+    for i, sig in signatures.items():
+        assert sig[:4] == struct.pack("<I", block)
+        pq.xmss_verify(data(active["keys"][i]), message, sig)
+    print(f"SDK set {set_id}: {QUORUM}/{N} XMSS signatures verified independently.")
+    return commitment, keccak(encoded), message, signatures, leaf, proof, order
+
+
+def handover(w3, fixture):
     w3.eth.default_account = w3.eth.accounts[0]
-    params = json.loads((HERE.parent / "data/beefy-commitment.json").read_text())["params"]
-    block = params["commitment"]["blockNumber"]
-    set_id = params["commitment"]["validatorSetID"]
-    leaf = params["leaf"]
-    proof = [Web3.to_bytes(hexstr=h) for h in params["leafProof"]]
-    current = session(set_id - 1, block - 1)[0]
-    active = session(set_id, block)
-    signing = active[0]
-    queued = session(set_id + 1, block + 1)
-    future = queued[0]
+    genesis = data(fixture["genesis"])
+    sets = fixture["sets"]
+    for s in sets:
+        for field, root in [("keys", "xmss"), ("addresses", "ecdsa")]:
+            assert len(set(s[field])) == N
+            assert levels(list(map(data, s[field])))[-1][0] == data(s[root])
+    votes = [
+        decode(vote, genesis, sets[i], sets[i + 1])
+        for i, vote in enumerate(fixture["votes"])
+    ]
+    commitment, digest, _, _, leaf, proof, order = votes[0]
+    block, set_id, payload = commitment
+    trusted = (set_id, N, data(sets[0]["ecdsa"]))
+    signing = (set_id + 1, N, data(sets[1]["xmss"]))
+    future = (set_id + 2, N, data(sets[2]["xmss"]))
+    addresses = list(map(data, sets[0]["addresses"]))
+    tree = levels(addresses)
+    ecdsa = []
+    for entry in fixture["votes"][0]["signatures"]:
+        i, sig = entry["index"], data(entry["ecdsa"])
+        ecdsa.append(
+            (
+                sig[64] + 27,
+                sig[:32],
+                sig[32:64],
+                i,
+                Web3.to_checksum_address(addresses[i]),
+                path(tree, i),
+            )
+        )
 
     code = bytes.fromhex((HERE / "leanxmss_initcode.hex").read_text())
     verifier = receipt(
@@ -106,45 +214,94 @@ def handover(w3):
     artifact = json.loads(
         (HERE.parents[1] / "out/BeefyClientXMSS.sol/BeefyClientXMSS.json").read_text()
     )
-    factory = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"]["object"])
-    deploy = factory.constructor(verifier, DELAY, 12, 20, block - 1, current, signing)
+    factory = w3.eth.contract(
+        abi=artifact["abi"], bytecode=artifact["bytecode"]["object"]
+    )
 
-    def deploy_client():
+    def deploy_client(chain=genesis):
+        deploy = factory.constructor(verifier, DELAY, 12, 20, block - 1, trusted, chain)
         deployment = receipt(w3, deploy.transact({"gas": deploy.estimate_gas()}))
         print(f"Client deployment (separate): {deployment.gasUsed:,} gas")
-        return w3.eth.contract(address=deployment.contractAddress, abi=artifact["abi"]).functions
+        return w3.eth.contract(
+            address=deployment.contractAddress, abi=artifact["abi"]
+        ).functions
 
-    # The reference client's current and next sets cover the two sample computations.
-    base = json.loads((HERE.parents[1] / "out/BeefyClient.sol/BeefyClient.json").read_text())
-    reference_factory = w3.eth.contract(abi=base["abi"], bytecode=base["bytecode"]["object"])
-    sampler = reference_factory.constructor(DELAY, 12, 20, FS_SAMPLE, block - 1, signing, future)
-    address = receipt(w3, sampler.transact({"gas": sampler.estimate_gas()})).contractAddress
-    reference = w3.eth.contract(address=address, abi=base["abi"]).functions
-    clients = (deploy_client(), deploy_client(), reference)
-
-    # Finish a perfect peak, then bag the next leaf against it.
-    root, previous = rotate(w3, clients, active, future, block, leaf, proof, (1 << len(proof)) - 1)
-    following = session(set_id + 2, block + 2)[0]
-    rotate(w3, clients, queued, following, block + 1, leaf, [root], 0, previous)
-
-
-def rotate(w3, clients, active, future, block, leaf, proof, order, previous=None):
-    client, fs, reference = clients
-    signing, signers, keys, tree = active
-    set_id = signing[0]
-    new_leaf = (
-        leaf["version"],
-        block - 1,
-        Web3.to_bytes(hexstr=leaf["parentHash"]),
-        *future,
-        Web3.to_bytes(hexstr=leaf["parachainHeadsRoot"]),
+    base = json.loads(
+        (HERE.parents[1] / "out/BeefyClient.sol/BeefyClient.json").read_text()
     )
-    root = mmr_root(new_leaf, proof, order)
-    commitment = (block, set_id, [(b"mh", root)])
-    digest = keccak(b"\x04mh\x80" + root + struct.pack("<IQ", block, set_id))
-    # Exercise indices on both sides of the 256-bit word boundary.
-    participants = [i * N // QUORUM for i in range(QUORUM)]
-    signatures = {i: signers[i].sign(digest + bytes(8), block) for i in participants}
+    reference_factory = w3.eth.contract(
+        abi=base["abi"], bytecode=base["bytecode"]["object"]
+    )
+    sampler = reference_factory.constructor(
+        DELAY, 12, 20, FS_SAMPLE, block - 1, signing, future
+    )
+    address = receipt(
+        w3, sampler.transact({"gas": sampler.estimate_gas()})
+    ).contractAddress
+    reference = w3.eth.contract(address=address, abi=base["abi"]).functions
+    assert reference.computeCommitmentHash(commitment).call() == digest
+
+    def bootstrap(client, votes=ecdsa, candidate=commitment, mmr_leaf=leaf):
+        return client.bootstrap(candidate, votes, mmr_leaf, proof, order)
+
+    stopped = deploy_client()
+    reject(stopped.disableEcdsaBootstrap(), "Unauthorized", w3.eth.accounts[1])
+    receipt(w3, stopped.disableEcdsaBootstrap().transact())
+    reject(bootstrap(stopped), "BootstrapDisabled")
+
+    client, fs = deploy_client(), deploy_client()
+    reject(bootstrap(client, ecdsa[:-1]), "InvalidValidatorProofLength")
+    reject(bootstrap(client, [ecdsa[0]] + ecdsa[:-1]), "InvalidValidatorProof")
+    wrong_member = (*ecdsa[-1][:-1], ecdsa[0][-1])
+    reject(bootstrap(client, ecdsa[:-1] + [wrong_member]), "InvalidValidatorProof")
+    wrong_signature = (*ecdsa[0][:3], *ecdsa[-1][3:])
+    reject(bootstrap(client, ecdsa[:-1] + [wrong_signature]), "InvalidSignature")
+    reject(
+        bootstrap(client, candidate=(block, set_id, [payload[0], (b"xm", leaf[5])])),
+        "InvalidSignature",
+    )
+    reject(bootstrap(client, mmr_leaf=(leaf[0], block, *leaf[2:])), "InvalidMMRLeaf")
+    reject(
+        bootstrap(client, mmr_leaf=(*leaf[:3], set_id + 2, *leaf[4:])), "InvalidMMRLeaf"
+    )
+    reject(
+        bootstrap(client, mmr_leaf=(*leaf[:5], signing[2], leaf[6])),
+        "InvalidMMRLeafProof",
+    )
+    for c in (client, fs):
+        submit(w3, bootstrap(c))
+        assert tuple(c.nextValidatorSet().call()[:3]) == signing
+        assert c.latestMMRRoot().call() == payload[0][1]
+        assert c.latestBeefyBlock().call() == block
+        reject(bootstrap(c), "BootstrapDisabled")
+        receipt(w3, c.disableEcdsaBootstrap().transact())
+        assert c.ecdsaDisabled().call()
+
+    wrong_chain = deploy_client(bytes(32))
+    receipt(w3, bootstrap(wrong_chain).transact({"gas": GAS_LIMIT}))
+    previous = None
+    for i in (1, 2):
+        previous = rotate(
+            w3,
+            (client, fs, reference),
+            sets[i],
+            votes[i],
+            data(fixture["votes"][i]["wrong_leaf"]),
+            previous,
+            wrong_chain,
+        )
+
+
+def rotate(w3, clients, active, decoded, wrong_leaf, previous, wrong_chain):
+    client, fs, reference = clients
+    commitment, digest, message, signatures, new_leaf, proof, order = decoded
+    block, set_id, payload = commitment
+    root = payload[0][1]
+    signing = (set_id, N, data(active["xmss"]))
+    future = (set_id + 1, N, payload[1][1])
+    keys = list(map(data, active["keys"]))
+    tree = levels(keys)
+    participants = list(signatures)
     bits = [0] * ((N + 255) // 256)
     for i in participants:
         bits[i // 256] |= 1 << (i % 256)
@@ -155,45 +312,55 @@ def rotate(w3, clients, active, future, block, leaf, proof, order, previous=None
     def sampled_proofs(sample):
         return [validator(i) for i in participants if sample[i // 256] >> (i % 256) & 1]
 
+    assert reference.computeCommitmentHash(commitment).call() == digest
     assert client.computeCommitmentHash(commitment).call() == digest
     costs = []
-
-    def submit(call):
-        tx = call.transact({"gas": GAS_LIMIT})
-        result = receipt(w3, tx)
-        size = len(w3.eth.get_transaction(tx)["input"])
-        if result.gasUsed < size * 64:
-            raise RuntimeError("Missing Amsterdam calldata floor. Use Anvil 1.10.1.")
-        raw_size = len(w3.eth.get_raw_transaction(tx))
-        assert raw_size <= 128 * 1024
-        print(
-            f"{call.fn_name:24} {size:>7,} B calldata  {raw_size:>7,} B tx  "
-            f"{result.gasUsed:>10,} gas"
-        )
-        costs.append(result.gasUsed)
-
     first = validator(0)
-    extra = (block, set_id, [(b"mh", root), (b"zz", b"extra")])
-    reject(client.submitInitial(extra, bits, first), "CommitmentNotRelevant")
-    # Valid signature on the right message, but at a different one-time leaf.
-    wrong_leaf = signers[0].sign(digest + bytes(8), block + 1)
-    pq.xmss_verify(keys[0], digest + bytes(8), wrong_leaf)
+    if previous is None:
+        reject(wrong_chain.submitInitial(commitment, bits, first), "InvalidSignature")
+    for malformed in [
+        payload[:1],
+        payload[::-1],
+        payload + [(b"zz", b"extra")],
+        [payload[0]] * 2,
+    ]:
+        reject(
+            client.submitInitial((block, set_id, malformed), bits, first),
+            "CommitmentNotRelevant",
+        )
+    for index in (0, 1):
+        changed = payload.copy()
+        changed[index] = (payload[index][0], payload[index][1][:-1])
+        reject(
+            client.submitInitial((block, set_id, changed), bits, first),
+            "InvalidMMRRootLength" if index == 0 else "InvalidCommitment",
+        )
+        changed[index] = (payload[index][0], bytes(32))
+        reject(
+            client.submitInitial((block, set_id, changed), bits, first),
+            "InvalidSignature",
+        )
+    pq.xmss_verify(keys[0], message, wrong_leaf)
     reject(
         client.submitInitial(commitment, bits, (*first[:3], wrong_leaf, first[4])),
         "InvalidSignature",
     )
     if previous is not None:
-        reject(client.submitInitial(commitment, bits, previous), "InvalidValidatorProof")
+        reject(
+            client.submitInitial(commitment, bits, previous), "InvalidValidatorProof"
+        )
     reject(
-        client.submitInitial(commitment, bits, (*first[:3], signatures[participants[1]], first[4])),
+        client.submitInitial(
+            commitment, bits, (*first[:3], signatures[participants[1]], first[4])
+        ),
         "InvalidSignature",
     )
     wrong_path = (*first[:4], path(tree, 2))
     reject(client.submitInitial(commitment, bits, wrong_path), "InvalidValidatorProof")
-    submit(client.submitInitial(commitment, bits, first))
+    costs.append(submit(w3, client.submitInitial(commitment, bits, first)))
     reject(client.commitPrevRandao(digest), "WaitPeriodNotOver")
     w3.manager.request_blocking("anvil_mine", [hex(DELAY - 1)])
-    submit(client.commitPrevRandao(digest))
+    costs.append(submit(w3, client.commitPrevRandao(digest)))
 
     sample = client.createFinalBitfield(digest, bits).call()
     proofs = sampled_proofs(sample)
@@ -205,8 +372,10 @@ def rotate(w3, clients, active, future, block, leaf, proof, order, previous=None
     reject(final([proofs[0]] + proofs[:-1]), "InvalidValidatorProof")
     bad = (*proofs[-1][:3], proofs[-1][3][::-1], proofs[-1][4])
     reject(final(proofs[:-1] + [bad]), "InvalidSignature")
-    reject(final(proofs, (*new_leaf[:5], signing[2], new_leaf[6])), "InvalidMMRLeafProof")
-    submit(final(proofs))
+    reject(
+        final(proofs, (*new_leaf[:5], signing[2], new_leaf[6])), "InvalidMMRLeafProof"
+    )
+    costs.append(submit(w3, final(proofs)))
 
     assert client.latestBeefyBlock().call() == block
     assert client.latestMMRRoot().call() == root
@@ -244,14 +413,17 @@ def rotate(w3, clients, active, future, block, leaf, proof, order, previous=None
     short = [bits[0] ^ 1, bits[1]]
     reject(fs.submitFiatShamirInitial(commitment, short, initial), "InvalidBitfield")
     padded = [bits[0], bits[1] | (1 << (N - 256))]
-    reject(fs.submitFiatShamirInitial(commitment, padded, initial), "InvalidBitfieldPadding")
+    reject(
+        fs.submitFiatShamirInitial(commitment, padded, initial),
+        "InvalidBitfieldPadding",
+    )
     outside = next(i for i in participants if not (sample[i // 256] >> (i % 256) & 1))
     reject(
         fs.submitFiatShamirInitial(commitment, bits, [validator(outside)]),
         "InvalidValidatorProof",
     )
     reject(fs.submitFiatShamirBatch(commitment, middle), "InvalidTicket")
-    submit(fs.submitFiatShamirInitial(commitment, bits, initial))
+    costs.append(submit(w3, fs.submitFiatShamirInitial(commitment, bits, initial)))
     assert state() == before
     competitor = w3.eth.accounts[1]
     reject(fs.submitFiatShamirBatch(commitment, middle), "InvalidTicket", competitor)
@@ -260,13 +432,17 @@ def rotate(w3, clients, active, future, block, leaf, proof, order, previous=None
     restart = fs.submitFiatShamirInitial(commitment, bits, middle)
     receipt(w3, restart.transact({"gas": GAS_LIMIT, "from": competitor}))
     reject(finish(last), "InvalidValidatorProofLength", competitor)
-    reject(fs.submitFiatShamirBatch(commitment, middle), "InvalidValidatorProof", competitor)
+    reject(
+        fs.submitFiatShamirBatch(commitment, middle),
+        "InvalidValidatorProof",
+        competitor,
+    )
     other = (block + 1, set_id, commitment[2])
     reject(fs.submitFiatShamirBatch(other, middle), "InvalidTicket")
     reject(fs.submitFiatShamirBatch(commitment, initial), "InvalidValidatorProof")
     reject(fs.submitFiatShamirBatch(commitment, []), "InvalidValidatorProofLength")
     reject(finish(last), "InvalidValidatorProofLength")
-    submit(fs.submitFiatShamirBatch(commitment, middle))
+    costs.append(submit(w3, fs.submitFiatShamirBatch(commitment, middle)))
     assert state() == before
     reject(finish(last[:-1]), "InvalidValidatorProofLength")
     reject(finish([middle[0]] + last[1:]), "InvalidValidatorProof")
@@ -277,15 +453,17 @@ def rotate(w3, clients, active, future, block, leaf, proof, order, previous=None
     reject(bad_final, "InvalidMMRLeafProof")
     failed = w3.eth.wait_for_transaction_receipt(bad_final.transact({"gas": GAS_LIMIT}))
     assert failed.status == 0 and state() == before
-    submit(finish(last))
+    costs.append(submit(w3, finish(last)))
     assert state() == (block, root, signing, future)
     reject(fs.submitFiatShamirBatch(commitment, middle), "StaleCommitment", competitor)
     reject(fs.submitFiatShamirInitial(commitment, bits, initial), "StaleCommitment")
-    print(f"Fiat-Shamir: {len(selected)} signatures in three transactions, {sum(costs):,} gas")
-    return root, first
+    print(
+        f"Fiat-Shamir: {len(selected)} signatures in three transactions, {sum(costs):,} gas"
+    )
+    return first
 
 
-def main():
+def main(fixture):
     with tempfile.TemporaryDirectory() as work:
         ipc = str(Path(work) / "anvil.ipc")
         node = subprocess.Popen(
@@ -312,11 +490,13 @@ def main():
                 time.sleep(0.05)
             else:
                 raise RuntimeError("Anvil did not start")
-            handover(w3)
+            handover(w3, fixture)
         finally:
             node.terminate()
             node.wait()
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) != 2:
+        raise SystemExit("Usage: uv run test/xmss/handover.py /path/to/polkadot-sdk")
+    main(sdk_fixture(Path(sys.argv[1]).resolve()))
