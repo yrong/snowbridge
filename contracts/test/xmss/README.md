@@ -16,8 +16,10 @@ It needs no wallet or external RPC. Only public fixtures leave the Rust process.
 
 ## Trust and handovers
 
-Each synthetic set has 320 authorities. The same 214 positions sign in each round
-and span both bitfield words. The authorities rotate one position per session.
+Each synthetic set has 320 authorities, and a minimum quorum of 214 signs each
+round. The signing positions are spread out so that both 256-bit bitfield words
+are used. The sets are test data and do not come from a staking election.
+
 Rust verifies ownership, signs each vote, checks the signatures and advances the
 SDK reference client through all three rounds.
 
