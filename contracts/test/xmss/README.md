@@ -41,12 +41,13 @@ the SDK uses. The EVM verifier checks only the XMSS signatures submitted on chai
    Fiat-Shamir path draws 93 positions once and checks three batches of 31. Only
    the final batch updates the MMR root and authority set.
 
-The SCALE commitment contains exactly two ordered 32-byte entries, `mh` for the
-MMR root and `xm` for the queued XMSS keys. ECDSA and sampling use the ordinary
-commitment hash. The harness cross-checks this hash and the Fiat-Shamir sample
-against `BeefyClient`. The XMSS message uses the SDK's provisional domain and
-the synthetic relay-chain genesis hash. The signature leaf index must equal
-the absolute block number.
+The SCALE commitment contains exactly two ordered 32-byte entries: `mh`, the MMR
+root, and `xm`, the root of the queued XMSS keys, which the MMR leaf does not carry.
+ECDSA and sampling keep the ordinary commitment hash, so the harness can cross-check
+it and the Fiat-Shamir sample against `BeefyClient`. The XMSS message adds the SDK's
+provisional domain and a synthetic genesis hash, which separate votes from ownership
+proofs and from other chains. The signature leaf index must equal the block number,
+so each height uses its own one-time key.
 
 ```text
 keccak256("BEEFY/vote/1" || genesis_hash || SCALE(commitment)) || "BEEFYVT1"
