@@ -170,7 +170,7 @@ def decode(vote, genesis, active, queued):
     for i, sig in signatures.items():
         assert sig[:4] == struct.pack("<I", block)
         pq.xmss_verify(data(active["keys"][i]), message, sig)
-    print(f"SDK set {set_id}: {QUORUM}/{N} XMSS signatures verified independently.")
+    print(f"SDK set {set_id}: {QUORUM}/{N} XMSS signatures checked with py-lean-pq.")
     return commitment, keccak(encoded), message, signatures, leaf, proof, order
 
 

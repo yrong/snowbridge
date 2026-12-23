@@ -16,10 +16,14 @@ It needs no wallet or external RPC. Only public fixtures leave the Rust process.
 
 ## Trust and handovers
 
-Each synthetic set has 320 authorities. The same 214 signers per round span both
-bitfield words. Rust verifies ownership, signs each vote, checks the signatures and
-advances the SDK reference client through all three rounds. Python independently
-checks the 642 XMSS signatures and rebuilds the ECDSA and XMSS authority trees.
+Each synthetic set has 320 authorities. The same 214 positions sign in each round
+and span both bitfield words. The authorities rotate one position per session.
+Rust verifies ownership, signs each vote, checks the signatures and advances the
+SDK reference client through all three rounds.
+
+Python independently rebuilds the messages and both authority trees. It checks
+all 642 XMSS signatures with `py-lean-pq`, which binds to the same leanVM code
+the SDK uses. The EVM verifier checks only the XMSS signatures submitted on chain.
 
 1. The Ethereum client starts with the trusted ECDSA address root of set 12766.
    It verifies 214 ordered ECDSA membership proofs and signatures on a dual-signed
@@ -50,6 +54,10 @@ The tests reject malformed payloads, altered roots, invalid MMR leaves, a wrong
 genesis hash, a valid signature at the wrong height, duplicate signers and stale
 or incomplete batches. They also retry a reverted final transaction.
 
+Every commitment in the demo is a handover. The demo does not test a second
+commitment signed by `currentValidatorSet` or rejection of a changed `xm` root
+within the same set.
+
 ## Local measurements
 
 One run on Anvil 1.10.1 with Amsterdam rules, Solidity 0.8.34 and the production
@@ -71,8 +79,11 @@ The largest XMSS transaction was 88,090 bytes. Bootstrap and each handover
 transaction passed with a gas limit of 2²⁴ and stayed below 128 KiB. The table
 excludes bootstrap, deployment and negative tests.
 
-**Deployment needs separate validation.** Anvil accepted the client deployment
-at its estimated 25,419,093 gas. A separate attempt capped at 2²⁴ failed.
+Deployment used **25,419,093 gas**. Under [EIP-8037](https://eips.ethereum.org/EIPS/eip-8037),
+storing 16,097 bytes of runtime code cost 24,628,410 state gas at 1,530 gas per
+byte. The 2²⁴ cap applies only to execution gas, so the demo uses a higher
+transaction gas limit for deployment. A separate run capped at 2²⁴ ran out of gas.
+
 These results establish local interoperability only. The SDK signer loses its
 keys on restart, and the demo supplies synthetic session and MMR data.
 
