@@ -22,8 +22,8 @@ from web3.exceptions import ContractCustomError, ContractLogicError
 HERE = Path(__file__).resolve().parent
 N = 320
 QUORUM = N - (N - 1) // 3
-DELAY = 128
 FS_SAMPLE = 103
+BATCH = 31
 GAS_LIMIT = 2**24
 keccak = Web3.keccak
 
@@ -147,14 +147,12 @@ def switch(w3):
     signing, signers, addresses, tree = ecdsa_set(last_ecdsa)
     active = xmss_set(first_xmss, block + 1)
     old = deploy(
-        w3, "BeefyClient", DELAY, 12, 20, FS_SAMPLE, block - 1,
+        w3, "BeefyClient", 128, 12, 20, FS_SAMPLE, block - 1,
         ecdsa_set(last_ecdsa - 1)[0], signing,
     )  # fmt: skip
 
     def take_over():
-        return deploy(
-            w3, "BeefyClientXMSS", verifier, DELAY, 12, 20, old.address, first_xmss
-        )
+        return deploy(w3, "BeefyClientXMSS", verifier, old.address, first_xmss)
 
     try:
         take_over()
@@ -195,38 +193,42 @@ def xmss_handover(w3, client, active, block, leaf, proof, bits):
     def validator(i):
         return (i, keys[i][:20], keys[i][20:], signatures[i], path(tree, i))
 
-    def initial(validator_proof):
-        return client.submitInitial(commitment, bits, validator_proof)
+    def remaining():
+        return selected(client.remainingSample(commitment, bits).call())
 
-    first = validator(0)
+    def send(proofs, candidate=new_leaf):
+        return client.submitFiatShamir(commitment, bits, proofs, candidate, proof, 0)
+
+    sample = remaining()
+    assert len(sample) == 93
+    i = sample[0]
+    first = validator(i)
     # Valid signature on the right message, but at a different one-time leaf.
-    wrong_leaf = signers[0].sign(message, block + 1)
-    pq.xmss_verify(keys[0], message, wrong_leaf)
-    reject(initial((*first[:3], wrong_leaf, first[4])), "InvalidSignature")
-    reject(initial((*first[:3], signatures[1], first[4])), "InvalidSignature")
-    reject(initial((*first[:4], path(tree, 2))), "InvalidValidatorProof")
-    gas = submit(w3, initial(first))
-    reject(client.commitPrevRandao(digest), "WaitPeriodNotOver")
-    w3.manager.request_blocking("anvil_mine", [hex(DELAY - 1)])
-    gas += submit(w3, client.commitPrevRandao(digest))
+    wrong_leaf = signers[i].sign(message, block + 1)
+    pq.xmss_verify(keys[i], message, wrong_leaf)
+    reject(send([(*first[:3], wrong_leaf, first[4])]), "InvalidSignature")
+    reject(send([(*first[:3], signatures[sample[1]], first[4])]), "InvalidSignature")
+    reject(send([(*first[:4], path(tree, sample[1]))]), "InvalidValidatorProof")
+    unsampled = next(i for i in range(QUORUM) if i not in sample)
+    reject(send([validator(unsampled)]), "InvalidValidatorProof")
 
-    proofs = [validator(i) for i in selected(client.createFinalBitfield(digest, bits).call())]
-    assert len(proofs) == 30
-
-    def final(chosen, candidate=new_leaf):
-        return client.submitFinal(commitment, bits, chosen, candidate, proof, 0)
-
-    reject(final([proofs[0]] + proofs[:-1]), "InvalidValidatorProof")
-    bad = (*proofs[-1][:3], proofs[-1][3][::-1], proofs[-1][4])
-    reject(final(proofs[:-1] + [bad]), "InvalidSignature")
-    reject(final(proofs, (*new_leaf[:5], signing[2], new_leaf[6])), "InvalidMMRLeafProof")
-    gas += submit(w3, final(proofs))
+    gas = 0
+    batches = [[validator(i) for i in sample[k : k + BATCH]] for k in range(0, 93, BATCH)]
+    for batch in batches[:-1]:
+        gas += submit(w3, send(batch))
+        reject(send(batch), "InvalidValidatorProof")
+        assert client.latestBeefyBlock().call() == block - 1
+    assert remaining() == sample[-BATCH:]
+    altered = (*new_leaf[:5], signing[2], new_leaf[6])
+    reject(send(batches[-1], altered), "InvalidMMRLeafProof")
+    gas += submit(w3, send(batches[-1]))
+    reject(send([]), "StaleCommitment")
 
     assert client.latestBeefyBlock().call() == block
     assert client.latestMMRRoot().call() == root
     assert tuple(client.currentValidatorSet().call()[:3]) == signing
     assert tuple(client.nextValidatorSet().call()[:3]) == future
-    print(f"XMSS handover: 1 + {len(proofs)} of {QUORUM} signatures checked, {gas:,} gas")
+    print(f"XMSS handover: {len(sample)} of {QUORUM} signatures checked, {gas:,} gas")
 
 
 def main():
