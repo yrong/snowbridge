@@ -211,6 +211,11 @@ def xmss_handover(w3, client, active, block, leaf, proof, bits):
     reject(send([(*first[:4], path(tree, sample[1]))]), "InvalidValidatorProof")
     unsampled = next(i for i in range(QUORUM) if i not in sample)
     reject(send([validator(unsampled)]), "InvalidValidatorProof")
+    reject(send([]), "InvalidValidatorProofLength")
+
+    # Another account submits part of the first batch. The relayer's sample must not change.
+    receipt(w3, send([first]).transact({"from": w3.eth.accounts[1], "gas": GAS_LIMIT}))
+    assert remaining() == sample
 
     gas = 0
     batches = [[validator(i) for i in sample[k : k + BATCH]] for k in range(0, 93, BATCH)]

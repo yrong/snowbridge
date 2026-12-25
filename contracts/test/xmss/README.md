@@ -20,16 +20,18 @@ The commitment and MMR leaf formats do not change.
 
 `submitFiatShamir` is the only way to update the client. 93 signatures do not fit in
 one transaction, so the relayer calls it three times with 31 signatures each. The
-calls need no waiting period. The last one applies the commitment.
+calls need no waiting period. The last one applies the commitment. Progress is kept
+per sender, so another account cannot make a batch fail by submitting part of it first.
 
-Each set has 320 synthetic validators and 214 sign. The XMSS leaf index must equal
-the block number. The test rejects a valid signature at the wrong leaf, a wrong
-signer, a wrong membership path, a signer outside the sample, a repeated batch and
-an altered MMR leaf.
+Each set has 320 synthetic validators and 214 claimed signers. All 214 XMSS validators
+sign, but only the 103 sampled ECDSA validators do. The XMSS leaf index must equal the
+block number. The test rejects a valid signature at the wrong leaf, a wrong signer, a
+wrong membership path, a signer outside the sample, an empty batch, a repeated batch
+and an altered MMR leaf.
 
 On Anvil 1.10.1 with Amsterdam rules, the XMSS handover used 16.97M gas and the last
 ECDSA handover used 3.68M gas with 103 Fiat-Shamir signatures. Deploying
-`BeefyClientXMSS` used 14.11M gas.
+`BeefyClientXMSS` used 14.23M gas.
 
 This is a local feasibility test with synthetic keys and MMR data. It does not cover
 the Gateway upgrade, the runtime change, a signing domain or durable signing history.

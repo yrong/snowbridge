@@ -38,7 +38,7 @@ contract BeefyClientXMSS {
     uint64 public latestBeefyBlock;
     BeefyClient.ValidatorSet public currentValidatorSet;
     BeefyClient.ValidatorSet public nextValidatorSet;
-    // Sampled validators still to check, by commitment and claimed signers.
+    // Sampled validators still to check, by sender, commitment and claimed signers.
     mapping(bytes32 => uint256[]) private pending;
 
     constructor(ILeanXmss _verifier, BeefyClient old, uint256 firstXmssSet) {
@@ -57,7 +57,8 @@ contract BeefyClientXMSS {
     }
 
     /// Check some of the sampled signatures. The full sample does not fit in one transaction, so
-    /// anyone can call this until none remain. The last call applies the commitment.
+    /// call this until none remain. The last call applies the commitment. Progress is per sender,
+    /// so another account cannot make a batch fail by submitting part of it first.
     function submitFiatShamir(
         BeefyClient.Commitment calldata commitment,
         uint256[] calldata bitfield,
@@ -69,6 +70,7 @@ contract BeefyClientXMSS {
         if (commitment.blockNumber <= latestBeefyBlock) {
             revert BeefyClient.StaleCommitment();
         }
+        if (proofs.length == 0) revert BeefyClient.InvalidValidatorProofLength();
         bytes32 digest = computeCommitmentHash(commitment);
         BeefyClient.ValidatorSet storage validators = validatorSet(commitment.validatorSetID);
         uint256[] memory sample = remainingSample(commitment, bitfield);
@@ -76,7 +78,7 @@ contract BeefyClientXMSS {
             verifyValidator(validators, sample, proofs[i], digest, commitment.blockNumber);
             Bitfield.unset(sample, proofs[i].index);
         }
-        bytes32 id = keccak256(abi.encode(digest, bitfield));
+        bytes32 id = keccak256(abi.encode(msg.sender, digest, bitfield));
         if (Bitfield.countSetBits(sample) != 0) {
             pending[id] = sample;
             return;
@@ -101,13 +103,13 @@ contract BeefyClientXMSS {
         emit BeefyClient.NewMMRRoot(root, commitment.blockNumber);
     }
 
-    /// The sampled validators whose signatures have not been checked yet.
+    /// The sampled validators whose signatures the caller has not submitted yet.
     function remainingSample(
         BeefyClient.Commitment calldata commitment,
         uint256[] calldata bitfield
     ) public view returns (uint256[] memory) {
         bytes32 digest = computeCommitmentHash(commitment);
-        uint256[] memory sample = pending[keccak256(abi.encode(digest, bitfield))];
+        uint256[] memory sample = pending[keccak256(abi.encode(msg.sender, digest, bitfield))];
         if (sample.length != 0) return sample;
 
         BeefyClient.ValidatorSet storage validators = validatorSet(commitment.validatorSetID);
