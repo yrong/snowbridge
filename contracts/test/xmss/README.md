@@ -22,6 +22,7 @@ The commitment and MMR leaf formats do not change.
 one transaction, so the relayer calls it three times with 31 signatures each. The
 calls need no waiting period. The last one applies the commitment. Progress is kept
 per sender, so another account cannot make a batch fail by submitting part of it first.
+Unfinished submissions stay in storage.
 
 Each set has 320 synthetic validators and 214 claimed signers. All 214 XMSS validators
 sign, but only the 103 sampled ECDSA validators do. The XMSS leaf index must equal the

@@ -224,10 +224,16 @@ def xmss_handover(w3, client, active, block, leaf, proof, bits):
         reject(send(batch), "InvalidValidatorProof")
         assert client.latestBeefyBlock().call() == block - 1
     assert remaining() == sample[-BATCH:]
+    # Progress must not carry over to another commitment or another set of claimed signers.
+    other = (*commitment[:2], [(b"mh", keccak(root))])
+    more = [bits[0] | 1 << QUORUM, bits[1]]
+    for args in ((other, bits), (commitment, more)):
+        assert len(selected(client.remainingSample(*args).call())) == 93
     altered = (*new_leaf[:5], signing[2], new_leaf[6])
     reject(send(batches[-1], altered), "InvalidMMRLeafProof")
     gas += submit(w3, send(batches[-1]))
     reject(send([]), "StaleCommitment")
+    reject(client.remainingSample(commitment, bits), "StaleCommitment")
 
     assert client.latestBeefyBlock().call() == block
     assert client.latestMMRRoot().call() == root

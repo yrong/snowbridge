@@ -67,13 +67,10 @@ contract BeefyClientXMSS {
         bytes32[] calldata leafProof,
         uint256 leafProofOrder
     ) external {
-        if (commitment.blockNumber <= latestBeefyBlock) {
-            revert BeefyClient.StaleCommitment();
-        }
-        if (proofs.length == 0) revert BeefyClient.InvalidValidatorProofLength();
         bytes32 digest = computeCommitmentHash(commitment);
         BeefyClient.ValidatorSet storage validators = validatorSet(commitment.validatorSetID);
         uint256[] memory sample = remainingSample(commitment, bitfield);
+        if (proofs.length == 0) revert BeefyClient.InvalidValidatorProofLength();
         for (uint256 i; i < proofs.length; ++i) {
             verifyValidator(validators, sample, proofs[i], digest, commitment.blockNumber);
             Bitfield.unset(sample, proofs[i].index);
@@ -108,6 +105,9 @@ contract BeefyClientXMSS {
         BeefyClient.Commitment calldata commitment,
         uint256[] calldata bitfield
     ) public view returns (uint256[] memory) {
+        if (commitment.blockNumber <= latestBeefyBlock) {
+            revert BeefyClient.StaleCommitment();
+        }
         bytes32 digest = computeCommitmentHash(commitment);
         uint256[] memory sample = pending[keccak256(abi.encode(msg.sender, digest, bitfield))];
         if (sample.length != 0) return sample;
