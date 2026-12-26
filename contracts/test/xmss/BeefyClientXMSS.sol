@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Snowfork <contact@snowfork.com>
 pragma solidity 0.8.34;
 
+import {ECDSA} from "openzeppelin/utils/cryptography/ECDSA.sol";
 import {BeefyClient} from "../../src/BeefyClient.sol";
 import {Bitfield} from "../../src/utils/Bitfield.sol";
 import {Math} from "../../src/utils/Math.sol";
@@ -20,12 +21,13 @@ interface ILeanXmss {
     ) external pure returns (bool);
 }
 
-/// Experimental Fiat-Shamir BEEFY client. It takes over from the ECDSA client at the first XMSS set.
+/// Experimental Fiat-Shamir BEEFY client for ECDSA and XMSS validators. It takes over from the ECDSA
+/// client before the first XMSS set, so the switch needs no pause.
 contract BeefyClientXMSS {
     struct ValidatorProof {
         uint256 index;
-        bytes20 root;
-        bytes20 parameter;
+        // Ethereum address for ECDSA, or root and parameter for XMSS.
+        bytes key;
         bytes signature;
         bytes32[] proof;
     }
@@ -41,18 +43,18 @@ contract BeefyClientXMSS {
     // Sampled validators still to check, by sender, commitment and claimed signers.
     mapping(bytes32 => uint256[]) private pending;
 
-    constructor(ILeanXmss _verifier, BeefyClient old, uint256 firstXmssSet) {
+    constructor(ILeanXmss _verifier, BeefyClient old) {
         require(
             address(_verifier).codehash
                 == 0x2a359a3cc911e527523a68d0e415219970a29ad71e015671ca789086827eb754,
             "wrong leanXMSS verifier"
         );
-        // The old client stores the next root without checking the key type.
-        (uint128 id, uint128 length, bytes32 root,) = old.nextValidatorSet();
-        require(id == firstXmssSet, "not the first XMSS set");
         verifier = _verifier;
         latestMMRRoot = old.latestMMRRoot();
         latestBeefyBlock = old.latestBeefyBlock();
+        (uint128 id, uint128 length, bytes32 root,) = old.currentValidatorSet();
+        currentValidatorSet = BeefyClient.ValidatorSet(id, length, root);
+        (id, length, root,) = old.nextValidatorSet();
         nextValidatorSet = BeefyClient.ValidatorSet(id, length, root);
     }
 
@@ -140,7 +142,7 @@ contract BeefyClientXMSS {
         bytes32 digest,
         uint32 height
     ) internal view {
-        bytes32 keyHash = keccak256(abi.encodePacked(proof.root, proof.parameter));
+        bytes32 keyHash = keccak256(proof.key);
         if (
             !SubstrateMerkleProof.verify(
                     validators.root, keyHash, proof.index, validators.length, proof.proof
@@ -149,12 +151,22 @@ contract BeefyClientXMSS {
             revert BeefyClient.InvalidValidatorProof();
         }
         bytes calldata sig = proof.signature;
-        if (
-            sig.length != 2264 || bytes4(sig[:4]) != ScaleCodec.encodeU32(height)
-                || !verifier.verify(
-                    proof.root, proof.parameter, height, digest, bytes8(0), sig[4:]
-                )
-        ) revert BeefyClient.InvalidSignature();
+        // The set root commits to the key, so its length is a safe way to tell its type.
+        bool valid;
+        if (proof.key.length == 20) {
+            valid = ECDSA.recover(digest, sig) == address(bytes20(proof.key));
+        } else if (proof.key.length == 40) {
+            valid = sig.length == 2264 && bytes4(sig[:4]) == ScaleCodec.encodeU32(height)
+                && verifier.verify(
+                    bytes20(proof.key[:20]),
+                    bytes20(proof.key[20:]),
+                    height,
+                    digest,
+                    bytes8(0),
+                    sig[4:]
+                );
+        }
+        if (!valid) revert BeefyClient.InvalidSignature();
     }
 
     function validatorSet(uint64 id) internal view returns (BeefyClient.ValidatorSet storage) {
