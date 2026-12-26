@@ -30,7 +30,7 @@ contract BeefyClientXMSS {
         bytes32[] proof;
     }
 
-    uint256 public constant fiatShamirRequiredSignatures = 93;
+    uint256 public constant fiatShamirRequiredSignatures = 103;
 
     ILeanXmss public immutable verifier;
 

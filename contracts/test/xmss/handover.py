@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 N = 320
 QUORUM = N - (N - 1) // 3
 FS_SAMPLE = 103
-BATCH = 31
+BATCH = 35
 GAS_LIMIT = 2**24
 keccak = Web3.keccak
 
@@ -200,7 +200,7 @@ def xmss_handover(w3, client, active, block, leaf, proof, bits):
         return client.submitFiatShamir(commitment, bits, proofs, candidate, proof, 0)
 
     sample = remaining()
-    assert len(sample) == 93
+    assert len(sample) == FS_SAMPLE
     i = sample[0]
     first = validator(i)
     # Valid signature on the right message, but at a different one-time leaf.
@@ -218,17 +218,17 @@ def xmss_handover(w3, client, active, block, leaf, proof, bits):
     assert remaining() == sample
 
     gas = 0
-    batches = [[validator(i) for i in sample[k : k + BATCH]] for k in range(0, 93, BATCH)]
+    batches = [[validator(i) for i in sample[k : k + BATCH]] for k in range(0, FS_SAMPLE, BATCH)]
     for batch in batches[:-1]:
         gas += submit(w3, send(batch))
         reject(send(batch), "InvalidValidatorProof")
         assert client.latestBeefyBlock().call() == block - 1
-    assert remaining() == sample[-BATCH:]
+    assert remaining() == sample[2 * BATCH :]
     # Progress must not carry over to another commitment or another set of claimed signers.
     other = (*commitment[:2], [(b"mh", keccak(root))])
     more = [bits[0] | 1 << QUORUM, bits[1]]
     for args in ((other, bits), (commitment, more)):
-        assert len(selected(client.remainingSample(*args).call())) == 93
+        assert len(selected(client.remainingSample(*args).call())) == FS_SAMPLE
     altered = (*new_leaf[:5], signing[2], new_leaf[6])
     reject(send(batches[-1], altered), "InvalidMMRLeafProof")
     gas += submit(w3, send(batches[-1]))

@@ -15,11 +15,11 @@ The commitment and MMR leaf formats do not change.
    The unmodified `BeefyClient` verifies and stores it.
 2. `BeefyClientXMSS` copies that set, the MMR root and the block number from the
    old client. Deployment reverts before the old client reaches the first XMSS set.
-3. The first XMSS set signs the next commitment. The new client checks 93 signatures
+3. The first XMSS set signs the next commitment. The new client checks 103 signatures
    selected by Fiat-Shamir, then stores the following XMSS set.
 
-`submitFiatShamir` is the only way to update the client. 93 signatures do not fit in
-one transaction, so the relayer calls it three times with 31 signatures each. The
+`submitFiatShamir` is the only way to update the client. 103 signatures do not fit in
+one transaction, so the relayer calls it three times with up to 35 signatures each. The
 calls need no waiting period. The last one applies the commitment. Progress is kept
 per sender, so another account cannot make a batch fail by submitting part of it first.
 Unfinished submissions stay in storage.
@@ -30,7 +30,7 @@ block number. The test rejects a valid signature at the wrong leaf, a wrong sign
 wrong membership path, a signer outside the sample, an empty batch, a repeated batch
 and an altered MMR leaf.
 
-On Anvil 1.10.1 with Amsterdam rules, the XMSS handover used 16.97M gas and the last
+On Anvil 1.10.1 with Amsterdam rules, the XMSS handover used 18.77M gas and the last
 ECDSA handover used 3.68M gas with 103 Fiat-Shamir signatures. Deploying
 `BeefyClientXMSS` used 14.23M gas.
 
