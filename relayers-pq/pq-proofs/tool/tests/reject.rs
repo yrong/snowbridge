@@ -60,6 +60,27 @@ fn finality() {
     rejects(BadFinalityProof, |u, _, _| { u.finality.as_mut().unwrap().finality_branch.pop(); });
     rejects(BadBlockRootsProof, |u, _, _| u.finality.as_mut().unwrap().block_roots_root.0[0] ^= 1);
 }
+/// Someone sends the update first without its finality proof. The proof still gets in afterwards, without votes.
+#[test]
+fn stripped_finality_can_follow() {
+    let (cfg, mut store, full) = ready();
+    let late = Update { confirmation: SlotConfirmation { votes: vec![], ..full.confirmation.clone() }, next_core: None, ..full.clone() };
+    assert_eq!(store.apply(&cfg, &late), Err(Empty), "block not confirmed yet");
+    assert_eq!(store.apply(&cfg, &Update { finality: None, ..full.clone() }), Ok(None)); assert_eq!(store.epoch, 23);
+    assert_eq!(store.apply(&cfg, &full), Err(WrongVote), "the full update is too late");
+
+    let before = store.clone();
+    let mut refuse = |want: Error, change: &dyn Fn(&mut Update)| { let mut u = late.clone(); change(&mut u); assert_eq!(store.apply(&cfg, &u), Err(want)); assert_eq!(store, before) };
+    refuse(Empty, &|u| u.confirmation.attested_header.state_root.0[0] ^= 1);
+    refuse(Empty, &|u| u.next_core = full.next_core.clone());
+    refuse(WrongVote, &|u| u.confirmation.votes = full.confirmation.votes.clone());
+    refuse(BadFinalityProof, &|u| u.finality.as_mut().unwrap().finalized_header.slot += 1);
+    refuse(BadBlockRootsProof, &|u| u.finality.as_mut().unwrap().block_roots_root.0[0] ^= 1);
+
+    assert_eq!(store.apply(&cfg, &late).unwrap().unwrap().slot, 160); assert_eq!(store, before);
+    store.apply(&cfg, &read("update-00000023")).unwrap();
+    assert_eq!(store.apply(&cfg, &late), Err(Empty), "only the latest confirmed block");
+}
 #[test]
 fn core_set() {
     fn set(u: &mut Update) -> &mut SetProof { u.next_core.as_mut().unwrap() }

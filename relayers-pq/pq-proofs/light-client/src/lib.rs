@@ -194,11 +194,13 @@ pub struct Store {
     pub members: Vec<Member>,
     pub orbit: Vec<u32>,
     pub seed: H,
+    /// Root of the block whose state gave this core. Its finality proof may follow later, without votes.
+    pub confirmed: H,
 }
 
-/// Checks a `SetProof` for `epoch` against a trusted state root. `held` are the members already known.
+/// Checks a `SetProof` for `epoch` against the state of a trusted block. `held` are the members already known.
 /// With `core_root` (EIP-8566) only this function and the tool's `set_proof` change.
-fn check_set(cfg: &Config, epoch: u64, held: &[Member], set: &SetProof, state_root: &H) -> Result<Store, Error> {
+fn check_set(cfg: &Config, epoch: u64, held: &[Member], set: &SetProof, block: &Header) -> Result<Store, Error> {
     ensure(set.attesting_set.epoch == epoch, WrongEpoch)?;
     let mut core = set.attesting_set.core.clone();
     core.sort_unstable();
@@ -215,8 +217,8 @@ fn check_set(cfg: &Config, epoch: u64, held: &[Member], set: &SetProof, state_ro
     let mut leaves: Vec<_> = members.iter().flat_map(Member::leaves).collect();
     leaves.push((gindex::randao_mix(cfg, epoch), set.randao_mix));
     leaves.push((gindex::attesting_set(epoch), set.attesting_set.root()));
-    ensure(multiproof_root(&leaves, &set.proof) == Some(*state_root), BadSetProof)?;
-    Ok(Store { epoch, members, orbit: set.attesting_set.orbit.clone(), seed: seed(epoch, &set.randao_mix) })
+    ensure(multiproof_root(&leaves, &set.proof) == Some(block.state_root), BadSetProof)?;
+    Ok(Store { epoch, members, orbit: set.attesting_set.orbit.clone(), seed: seed(epoch, &set.randao_mix), confirmed: block.root() })
 }
 /// Committee seed: sha256(DOMAIN_BEACON_ATTESTER, epoch, mix).
 pub fn seed(epoch: u64, mix: &H) -> H {
@@ -228,7 +230,11 @@ impl Store {
     /// Bootstraps from a snapshot whose header the caller trusts.
     pub fn new(cfg: &Config, s: &CoreSnapshot) -> Result<Self, Error> {
         ensure(branch_root(s.block_roots_root, &s.block_roots_branch, gindex::BLOCK_ROOTS) == Some(s.header.state_root), BadBlockRootsProof)?;
-        check_set(cfg, s.header.slot / cfg.slots_per_epoch, &[], &s.set, &s.header.state_root)
+        check_set(cfg, s.header.slot / cfg.slots_per_epoch, &[], &s.set, &s.header)
+    }
+    /// Whether both have the same core and committees, whichever block they learned them from.
+    pub fn same_core(&self, other: &Self) -> bool {
+        (self.epoch, &self.members, &self.orbit, self.seed) == (other.epoch, &other.members, &other.orbit, other.seed)
     }
     /// Positions in `members` of the core members on duty in `slot`.
     pub fn on_duty(&self, cfg: &Config, slot: u64) -> Vec<usize> {
@@ -271,8 +277,10 @@ impl Store {
     /// Applies an update. Returns the finalized header it proves, if any. On error nothing changes.
     pub fn apply(&mut self, cfg: &Config, u: &Update) -> Result<Option<Header>, Error> {
         ensure(u.finality.is_some() || u.next_core.is_some(), Empty)?;
-        self.verify_slot(cfg, &u.confirmation)?;
         let attested = &u.confirmation.attested_header;
+        // Anyone can strip the finality proof from an update and send it first, so the proof is also accepted afterwards.
+        let late_finality = u.next_core.is_none() && u.confirmation.votes.is_empty() && attested.root() == self.confirmed;
+        if !late_finality { self.verify_slot(cfg, &u.confirmation)?; }
         if let Some(f) = &u.finality {
             let root = f.finalized_header.root();
             ensure(branch_root(root, &f.finality_branch, gindex::FINALIZED_ROOT) == Some(attested.state_root), BadFinalityProof)?;
@@ -281,7 +289,7 @@ impl Store {
         if let Some(set) = &u.next_core {
             // Only a block of this epoch has the final mix and attesting set of the next.
             ensure(attested.slot / cfg.slots_per_epoch == self.epoch, WrongEpoch)?;
-            *self = check_set(cfg, self.epoch + 1, &self.members, set, &attested.state_root)?;
+            *self = check_set(cfg, self.epoch + 1, &self.members, set, attested)?;
         }
         Ok(u.finality.as_ref().map(|f| f.finalized_header))
     }

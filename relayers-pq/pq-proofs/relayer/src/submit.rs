@@ -72,10 +72,18 @@ pub async fn run(node: &str, dir: &str, signer: Keypair) -> Res<()> {
 }
 async fn follow(node: &str, dir: &str, signer: &Keypair, failures: &mut u32) -> Res<()> {
     let chain = Chain { api: OnlineClient::from_insecure_url(node).await?, signer: signer.clone() };
+    let mut checked = 0;
     loop {
         let core = chain.core().await?;
         let ours: Option<Store> = read(dir, &format!("store-{}", core.epoch))?;
-        if ours.as_ref().is_some_and(|s| *s != core) { return Err(format!("epoch {}: BridgeHub's core table differs from ours", core.epoch).into()) }
+        if ours.as_ref().is_some_and(|s| !s.same_core(&core)) { return Err(format!("epoch {}: BridgeHub's core table differs from ours", core.epoch).into()) }
+        // Once per epoch: if the last core update got in without the finality we have, send that on its own.
+        if checked != core.epoch {
+            checked = core.epoch; let finalized = chain.finalized_slot().await?;
+            if let Some(late) = late_finality(dir, &core)?.filter(|u| u.finality.as_ref().is_some_and(|f| f.finalized_header.slot > finalized)) {
+                match chain.submit(&late).await { Ok(r) => log(&format!("epoch {}: sent the missing finality, {} bytes", core.epoch - 1, r["tx_bytes"])), Err(e) => log(&format!("epoch {}: missing finality refused: {e}", core.epoch - 1)) }
+            }
+        }
         let Some(update) = read::<Update>(dir, &format!("update-{}", core.epoch))? else {
             if ours.is_none() && latest_store(dir)?.is_some_and(|e| e > core.epoch) { return Err(format!("BridgeHub is at epoch {}, before our first saved update", core.epoch).into()) }
             tokio::time::sleep(Duration::from_secs(1)).await; continue
@@ -87,6 +95,14 @@ async fn follow(node: &str, dir: &str, signer: &Keypair, failures: &mut u32) -> 
         writeln!(std::fs::OpenOptions::new().create(true).append(true).open(format!("{dir}/submitted.jsonl"))?, "{r}")?;
         log(&format!("epoch {}: accepted in block {}, finalized slot {}, {} signatures, {} bytes, paid {}", core.epoch, r["block"], r["finalized_slot"], r["signatures"], r["tx_bytes"], r["paid"]));
     }
+}
+
+/// The finality proof of our update for the previous epoch, without votes.
+/// shortcut: none if another block of that epoch was confirmed on BridgeHub. Production should then build it from that block's state.
+fn late_finality(dir: &str, core: &Store) -> Res<Option<Update>> {
+    let Some(u) = core.epoch.checked_sub(1).map(|e| read::<Update>(dir, &format!("update-{e}"))).transpose()?.flatten() else { return Ok(None) };
+    let attested_header = u.confirmation.attested_header;
+    Ok((u.finality.is_some() && attested_header.root() == core.confirmed).then_some(Update { confirmation: SlotConfirmation { attested_header, votes: vec![] }, finality: u.finality, next_core: None }))
 }
 
 /// Puts the checkpoint in a raw chain spec, as `force_checkpoint` would store it: a local BridgeHub has no root account.

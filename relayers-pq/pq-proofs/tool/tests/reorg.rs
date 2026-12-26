@@ -64,10 +64,10 @@ fn reorg_into_an_earlier_epoch_needs_a_new_checkpoint() {
     let cfg = cfg();
     let (dropped, kept) = (Branch { name: 1, since: E - 1 }, Branch { name: 2, since: E - 1 });
     // Both branches agree on the core of epoch E, so either can convince the client.
-    let mut client = dropped.store(E); assert_eq!(client, kept.store(E));
+    let mut client = dropped.store(E); assert!(client.same_core(&kept.store(E)));
     assert!(client.clone().apply(&cfg, &kept.update(E * SPE + 2)).is_ok());
     let fin = client.apply(&cfg, &dropped.update(E * SPE + 1)).unwrap().unwrap();
-    assert_eq!(client, dropped.store(E + 1)); assert_ne!(client, kept.store(E + 1));
+    assert!(client.same_core(&dropped.store(E + 1))); assert!(!client.same_core(&kept.store(E + 1)));
     assert_eq!(fin.root(), Branch { name: 1, since: E }.block((E - 2) * SPE, H::default()).0.root());
     assert!(fin.slot / SPE < dropped.since, "finalized before the split");
 
@@ -87,7 +87,7 @@ fn reorg_into_an_earlier_epoch_needs_a_new_checkpoint() {
     // A checkpoint on the other branch, as `force_checkpoint` sets it, gets the client going again.
     let (head, st) = kept.block((E + 1) * SPE, H::default());
     client = Store::new(&cfg, &st.snapshot(&cfg, head)).unwrap();
-    assert!(client.apply(&cfg, &kept.update((E + 1) * SPE + 3)).is_ok()); assert_eq!(client, kept.store(E + 2));
+    assert!(client.apply(&cfg, &kept.update((E + 1) * SPE + 3)).is_ok()); assert!(client.same_core(&kept.store(E + 2)));
 }
 
 /// The dropped block and its replacement split within the epoch. The next core was settled before that, so the client
@@ -99,5 +99,5 @@ fn reorg_within_an_epoch_is_harmless() {
     let (gone, there) = (dropped.update(E * SPE + 1), kept.update(E * SPE + 2));
     assert_ne!(gone.confirmation.attested_header.state_root, there.confirmation.attested_header.state_root);
     let mut client = dropped.store(E); client.apply(&cfg, &gone).unwrap();
-    for e in E + 1..E + 4 { assert!(client.apply(&cfg, &kept.update(e * SPE + 1)).is_ok(), "epoch {e}"); assert_eq!(client, kept.store(e + 1)) }
+    for e in E + 1..E + 4 { assert!(client.apply(&cfg, &kept.update(e * SPE + 1)).is_ok(), "epoch {e}"); assert!(client.same_core(&kept.store(e + 1))) }
 }
