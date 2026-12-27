@@ -4,7 +4,7 @@ Run from `contracts` with Foundry 1.10.1 and uv. The script creates and stops
 its own local Anvil node. It needs no wallet or external RPC.
 
 ```sh
-FOUNDRY_PROFILE=production forge build test/xmss/BeefyClientXMSS.sol src/BeefyClient.sol
+FOUNDRY_PROFILE=production forge build src/BeefyClientXMSS.sol src/BeefyClient.sol
 uv run test/xmss/handover.py
 ```
 
@@ -30,17 +30,22 @@ Each set has 320 synthetic validators and 214 claimed signers. The script signs 
 for the validators it submits. The XMSS leaf index must equal the block number. The test
 rejects a valid signature at the wrong leaf, a signature by another signer, a key that is
 not in the set, a wrong membership path, a signer outside the sample, an empty batch, a
-repeated batch and an altered MMR leaf.
+repeated batch and an altered MMR leaf. It also rejects a wrong verifier, too few claimed
+signers, padding bits, a payload without a valid MMR root and a next set that is not newer.
+For the ECDSA set, both clients must select the same signatures. The mixed set signs a
+payload with an extra entry, which the client accepts. After each handover, the script
+calls `verifyMMRLeafProof` as the Gateway does and checks both the original and altered
+leaves.
 
 Gas on Anvil 1.10.1 with Amsterdam rules:
 
 | Signing set | Transactions | Gas |
 |---|---:|---:|
 | ECDSA | 1 | 4.52M |
-| Mixed | 2 | 11.35M |
+| Mixed | 2 | 11.37M |
 | XMSS | 3 | 19.20M |
 
-Deploying `BeefyClientXMSS` used 15.70M gas.
+Deploying `BeefyClientXMSS` used 16.60M gas.
 
 This is a local feasibility test with synthetic keys and MMR data. It does not cover
 the Gateway upgrade, message proofs, the runtime change, a signing domain or durable

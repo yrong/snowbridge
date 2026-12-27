@@ -3,12 +3,12 @@
 pragma solidity 0.8.34;
 
 import {ECDSA} from "openzeppelin/utils/cryptography/ECDSA.sol";
-import {BeefyClient} from "../../src/BeefyClient.sol";
-import {Bitfield} from "../../src/utils/Bitfield.sol";
-import {Math} from "../../src/utils/Math.sol";
-import {MMRProof} from "../../src/utils/MMRProof.sol";
-import {ScaleCodec} from "../../src/utils/ScaleCodec.sol";
-import {SubstrateMerkleProof} from "../../src/utils/SubstrateMerkleProof.sol";
+import {BeefyClient} from "./BeefyClient.sol";
+import {Bitfield} from "./utils/Bitfield.sol";
+import {Math} from "./utils/Math.sol";
+import {MMRProof} from "./utils/MMRProof.sol";
+import {ScaleCodec} from "./utils/ScaleCodec.sol";
+import {SubstrateMerkleProof} from "./utils/SubstrateMerkleProof.sol";
 
 interface ILeanXmss {
     function verify(
@@ -69,6 +69,7 @@ contract BeefyClientXMSS {
         bytes32[] calldata leafProof,
         uint256 leafProofOrder
     ) external {
+        bytes32 root = mmrRoot(commitment);
         bytes32 digest = computeCommitmentHash(commitment);
         BeefyClient.ValidatorSet storage validators = validatorSet(commitment.validatorSetID);
         uint256[] memory sample = remainingSample(commitment, bitfield);
@@ -84,7 +85,6 @@ contract BeefyClientXMSS {
         }
         delete pending[id];
 
-        bytes32 root = mmrRoot(commitment);
         if (commitment.validatorSetID == nextValidatorSet.id) {
             if (leaf.nextAuthoritySetID <= nextValidatorSet.id) {
                 revert BeefyClient.InvalidMMRLeaf();
@@ -100,6 +100,14 @@ contract BeefyClientXMSS {
         latestMMRRoot = root;
         latestBeefyBlock = commitment.blockNumber;
         emit BeefyClient.NewMMRRoot(root, commitment.blockNumber);
+    }
+
+    function verifyMMRLeafProof(bytes32 leafHash, bytes32[] calldata proof, uint256 proofOrder)
+        external
+        view
+        returns (bool)
+    {
+        return MMRProof.verifyLeafProof(latestMMRRoot, leafHash, proof, proofOrder);
     }
 
     /// The sampled validators whose signatures the caller has not submitted yet.
@@ -182,13 +190,19 @@ contract BeefyClientXMSS {
         pure
         returns (bytes32)
     {
-        bytes32 root = mmrRoot(commitment);
+        bytes memory payload = ScaleCodec.checkedEncodeCompactU32(commitment.payload.length);
+        for (uint256 i; i < commitment.payload.length; ++i) {
+            BeefyClient.PayloadItem calldata item = commitment.payload[i];
+            payload = bytes.concat(
+                payload,
+                item.payloadID,
+                ScaleCodec.checkedEncodeCompactU32(item.data.length),
+                item.data
+            );
+        }
         return keccak256(
             bytes.concat(
-                ScaleCodec.checkedEncodeCompactU32(1),
-                bytes2("mh"),
-                ScaleCodec.checkedEncodeCompactU32(32),
-                root,
+                payload,
                 ScaleCodec.encodeU32(commitment.blockNumber),
                 ScaleCodec.encodeU64(commitment.validatorSetID)
             )
@@ -196,12 +210,14 @@ contract BeefyClientXMSS {
     }
 
     function mmrRoot(BeefyClient.Commitment calldata commitment) internal pure returns (bytes32) {
-        if (commitment.payload.length != 1 || commitment.payload[0].payloadID != bytes2("mh")) {
-            revert BeefyClient.CommitmentNotRelevant();
+        for (uint256 i; i < commitment.payload.length; ++i) {
+            BeefyClient.PayloadItem calldata item = commitment.payload[i];
+            if (item.payloadID == bytes2("mh")) {
+                if (item.data.length != 32) revert BeefyClient.InvalidMMRRootLength();
+                return bytes32(item.data);
+            }
         }
-        bytes calldata data = commitment.payload[0].data;
-        if (data.length != 32) revert BeefyClient.InvalidMMRRootLength();
-        return bytes32(data);
+        revert BeefyClient.CommitmentNotRelevant();
     }
 
     function hashLeaf(BeefyClient.MMRLeaf calldata leaf) internal pure returns (bytes32) {

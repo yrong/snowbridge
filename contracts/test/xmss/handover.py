@@ -17,7 +17,7 @@ from pathlib import Path
 import py_lean_pq as pq
 from eth_keys import keys as ecdsa
 from web3 import Web3
-from web3.exceptions import ContractCustomError
+from web3.exceptions import ContractCustomError, ContractLogicError
 
 HERE = Path(__file__).resolve().parent
 N = 320
@@ -50,8 +50,12 @@ def path(tree, index):
     return siblings
 
 
+def leaf_hash(leaf):
+    return keccak(struct.pack("<BI32sQI32s32s", *leaf))
+
+
 def mmr_root(leaf, proof, order):
-    node = keccak(struct.pack("<BI32sQI32s32s", *leaf))
+    node = leaf_hash(leaf)
     for i, sibling in enumerate(proof):
         node = keccak(sibling + node if order >> i & 1 else node + sibling)
     return node
@@ -99,7 +103,7 @@ def sign(signer, digest, block):
     return signer.sign(digest + bytes(8), block)
 
 
-def commit(block, set_id, future, leaf, proof, order):
+def commit(block, set_id, future, leaf, proof, order, extra=()):
     """Build the commitment whose MMR leaf carries the next set's key root."""
     new_leaf = (
         leaf["version"],
@@ -109,8 +113,11 @@ def commit(block, set_id, future, leaf, proof, order):
         Web3.to_bytes(hexstr=leaf["parachainHeadsRoot"]),
     )
     root = mmr_root(new_leaf, proof, order)
-    digest = keccak(b"\x04mh\x80" + root + struct.pack("<IQ", block, set_id))
-    return (block, set_id, [(b"mh", root)]), digest, root, new_leaf
+    payload = [*extra, (b"mh", root)]
+    # A SCALE compact length below 64 is one byte.
+    encoded = b"".join(id_ + bytes([len(data) << 2]) + data for id_, data in payload)
+    digest = keccak(bytes([len(payload) << 2]) + encoded + struct.pack("<IQ", block, set_id))
+    return (block, set_id, payload), digest, root, new_leaf
 
 
 def selected(sample):
@@ -153,6 +160,12 @@ def switch(w3):
     sets = [validator_set(kind, first + i, block + i) for i, kind in enumerate(BATCHES)]
     previous = validator_set("ecdsa", first - 1, block)[0]
     old = deploy(w3, "BeefyClient", 128, 12, 20, FS_SAMPLE, block - 1, previous, sets[0][0])
+    try:
+        deploy(w3, "BeefyClientXMSS", old.address, old.address)
+    except ContractLogicError as exc:
+        assert "wrong leanXMSS verifier" in str(exc), exc
+    else:
+        raise AssertionError("accepted a wrong verifier")
     # Deployed once, before any set announces an XMSS key.
     client = deploy(w3, "BeefyClientXMSS", verifier, old.address)
     assert tuple(client.currentValidatorSet().call()[:3]) == previous
@@ -162,25 +175,56 @@ def switch(w3):
     sets.append(validator_set("xmss", first + len(sets), block + len(sets)))
     for i, (kind, batch) in enumerate(BATCHES.items()):
         future = sets[i + 1][0]
-        root = handover(w3, client, kind, batch, sets[i], future, block + i, leaf, proof, order)
+        root = handover(
+            w3, old, client, kind, batch, sets[i], future, block + i, leaf, proof, order
+        )
         proof, order = [root], 0
 
 
-def handover(w3, client, kind, batch, active, future, block, leaf, proof, order):
+def handover(w3, old, client, kind, batch, active, future, block, leaf, proof, order):
     """Have the active set sign the leaf with the future set's root. Returns the new MMR root."""
     signing, signers, keys, tree = active
-    commitment, digest, root, new_leaf = commit(block, signing[0], future, leaf, proof, order)
+    # The mixed set signs a payload with another entry before the MMR root.
+    extra = [(b"aa", b"other")] if kind == "mixed" else []
+    link = (leaf, proof, order, extra)
+    commitment, digest, root, new_leaf = commit(block, signing[0], future, *link)
     bits = [(1 << min(256, max(0, QUORUM - i))) - 1 for i in range(0, N, 256)]
     assert client.computeCommitmentHash(commitment).call() == digest
 
-    def validator(i):
-        return (i, keys[i], sign(signers[i], digest, block), path(tree, i))
+    def validator(i, message=digest):
+        return (i, keys[i], sign(signers[i], message, block), path(tree, i))
 
     def remaining():
         return selected(client.remainingSample(commitment, bits).call())
 
     def send(proofs, candidate=new_leaf):
         return client.submitFiatShamir(commitment, bits, proofs, candidate, proof, order)
+
+    # One claimed signer below the quorum, and a claimed signer past the end of the set.
+    for bad, error in (
+        ([bits[0] >> 1, bits[1]], "InvalidBitfield"),
+        ([bits[0], 1 << (N % 256)], "InvalidBitfieldPadding"),
+    ):
+        reject(client.remainingSample(commitment, bad), error)
+    for payload, error in (
+        ([(b"aa", root)], "CommitmentNotRelevant"),
+        ([(b"mh", root[:31])], "InvalidMMRRootLength"),
+    ):
+        unusable = (*commitment[:2], payload)
+        call = client.submitFiatShamir(unusable, bits, [], new_leaf, proof, order)
+        reject(call, error)
+    if kind == "ecdsa":
+        # Both clients must pick the same sample, also with an extra payload entry.
+        for payload in (commitment[2], [(b"aa", b"other"), *commitment[2]]):
+            args = ((*commitment[:2], payload), bits)
+            expected = old.createFiatShamirFinalBitfield(*args).call()
+            assert client.remainingSample(*args).call() == expected
+        # A fully signed handover to a set that is not newer. An XMSS key must not sign twice here.
+        repeat, message, _, old_leaf = commit(block, signing[0], signing, *link)
+        chosen = selected(client.remainingSample(repeat, bits).call())
+        proofs = [validator(i, message) for i in chosen]
+        call = client.submitFiatShamir(repeat, bits, proofs, old_leaf, proof, order)
+        reject(call, "InvalidMMRLeaf")
 
     sample = remaining()
     assert len(sample) == FS_SAMPLE
@@ -191,7 +235,8 @@ def handover(w3, client, kind, batch, active, future, block, leaf, proof, order)
         wrong_leaf = signers[i].sign(digest + bytes(8), block + 1)
         pq.xmss_verify(keys[i], digest + bytes(8), wrong_leaf)
         reject(send([(i, keys[i], wrong_leaf, first[3])]), "InvalidSignature")
-    reject(send([(*first[:2], validator(sample[1])[2], first[3])]), "InvalidSignature")
+    peer = next(j for j in sample[1:] if type(signers[j]) is type(signers[i]))
+    reject(send([(*first[:2], validator(peer)[2], first[3])]), "InvalidSignature")
     reject(send([(*first[:3], path(tree, sample[1]))]), "InvalidValidatorProof")
     # A valid ECDSA signature by a key outside the set, and a key of neither length.
     outsider = ecdsa.PrivateKey(seed(0, 0))
@@ -226,6 +271,8 @@ def handover(w3, client, kind, batch, active, future, block, leaf, proof, order)
 
     assert client.latestBeefyBlock().call() == block
     assert client.latestMMRRoot().call() == root
+    assert client.verifyMMRLeafProof(leaf_hash(new_leaf), proof, order).call()
+    assert not client.verifyMMRLeafProof(leaf_hash(altered), proof, order).call()
     assert tuple(client.currentValidatorSet().call()[:3]) == signing
     assert tuple(client.nextValidatorSet().call()[:3]) == future
     print(f"{kind} set: {len(sample)} of {QUORUM} signatures checked, {gas:,} gas")
